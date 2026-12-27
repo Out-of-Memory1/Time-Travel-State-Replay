@@ -2,19 +2,24 @@
 
 An event-sourced Java 21 backend core backed by MySQL 8, designed so an append-only audit log is the single source of truth for live state, undo/redo history, snapshots, and historical "as-of" queries.
 
-## Current Status (WBS 1.1–1.2 — Implemented)
+## Current Status (WBS 1.1–1.3 — Implemented)
 
-**WBS 1.1 (project structure)** and **WBS 1.2 (connection pooling & lease separation)** are implemented today:
+**WBS 1.1 (project structure)**, **WBS 1.2 (connection pooling & lease separation)**, and **WBS 1.3 (Flyway SQL migrations V1–V3)** are implemented today:
 
-- Maven project configuration ([pom.xml](pom.xml)) targeting Java 21 (`maven.compiler.release = 21`, UTF-8, `maven-compiler-plugin` `3.13.0`), with **HikariCP `5.1.0`** and **MySQL Connector/J `8.4.0`** declared (no Flyway, Jackson, or Testcontainers yet).
+- Maven project configuration ([pom.xml](pom.xml)) targeting Java 21 (`maven.compiler.release = 21`, UTF-8, `maven-compiler-plugin` `3.13.0`), with **HikariCP `5.1.0`**, **MySQL Connector/J `8.4.0`**, and **Flyway `10.20.1`** (`flyway-core` and `flyway-mysql`) declared (no Jackson or Testcontainers yet).
 - Base package `com.timetravel.replay` with a minimal [App.java](src/main/java/com/timetravel/replay/App.java) entrypoint.
 - Standard Maven directory layout and `package-info.java` placeholders for all planned modules.
 - [DatabaseConfig.java](src/main/java/com/timetravel/replay/config/DatabaseConfig.java) providing:
   - **`createDataSource()`** — builds a pooled `HikariDataSource` for normal reads/writes with Connector/J settings `connectionTimeZone=UTC`, `preserveInstants=true`, `useCursorFetch=true`, and `rewriteBatchedStatements=true`, plus lifecycle defaults (`connectionTimeout`, `idleTimeout`, `maxLifetime`, `keepaliveTime`).
   - **`openLeaseConnection()`** — opens a dedicated, non-pooled JDBC `Connection` via `DriverManager.getConnection(...)` (with `connectionTimeZone=UTC` and `preserveInstants=true`) strictly for the MySQL `GET_LOCK` writer lease so closing it terminates the session and it is never returned to or recycled by the pool.
+- [DatabaseMigration.java](src/main/java/com/timetravel/replay/config/DatabaseMigration.java) providing **`configure(DataSource)`** and **`migrate(DataSource)`** helpers that configure and run Flyway against the application `DataSource`, targeting `classpath:db/migration`.
+- Flyway SQL migrations under `src/main/resources/db/migration/` as the single DDL source of truth (currently compile-verified only until MySQL 8 Testcontainers is added in WBS 1.5):
+  - [V1__audit_log.sql](src/main/resources/db/migration/V1__audit_log.sql) — append-only `audit_log` table with monotonic `BIGINT UNSIGNED AUTO_INCREMENT` `log_id`, `BINARY(16)` IDs (`command_id` `UNIQUE`, `target_id`), `ENUM('DO','UNDO','REDO')` `entry_kind`, nullable `ref_log_id`, `LONGTEXT` `payload`, `DATETIME(6)` `created_at`, optional SHA-256 hash-chain columns (`prev_hash`, `row_hash`), and secondary indexes (`idx_target_history`, `idx_created_at`).
+  - [V2__snapshots.sql](src/main/resources/db/migration/V2__snapshots.sql) — `snapshots` table with nullable `UNIQUE` `last_log_id` (no foreign key to `audit_log`), `format_version`, `LONGTEXT` `state_payload`, SHA-256 `BINARY(32)` `state_hash`, `TEXT` `undo_stack`/`redo_stack`, and `DATETIME(6)` `created_at`.
+  - [V3__projection.sql](src/main/resources/db/migration/V3__projection.sql) — materialized `items` read projection table with app-generated `BINARY(16)` `id`, `name`, `LONGTEXT` `payload`, `BIGINT UNSIGNED` `version`, and `DATETIME(6)` `updated_at` (no `AUTO_INCREMENT`, no `DEFAULT CURRENT_TIMESTAMP`, and no triggers).
 - [.gitignore](.gitignore) configured for Maven, compiled artifacts, IDE metadata, and OS files.
 
-Everything beyond WBS 1.2 (Flyway migrations, shared Jackson `ObjectMapper`, Testcontainers/jqwik test harness, domain model, persistence DAOs, single-writer engine, time-travel queries, and lease watcher) is **Planned** and not yet implemented.
+Everything beyond WBS 1.3 (shared Jackson `ObjectMapper`, Testcontainers/jqwik test harness, domain model, persistence DAOs, single-writer engine, time-travel queries, and lease watcher) is **Planned** and not yet implemented.
 
 ## Project Structure
 
@@ -30,6 +35,7 @@ Everything beyond WBS 1.2 (Flyway migrations, shared Jackson `ObjectMapper`, Tes
     │   │   ├── command/package-info.java
     │   │   ├── config
     │   │   │   ├── DatabaseConfig.java
+    │   │   │   ├── DatabaseMigration.java
     │   │   │   └── package-info.java
     │   │   ├── domain
     │   │   │   ├── events/package-info.java
@@ -41,7 +47,12 @@ Everything beyond WBS 1.2 (Flyway migrations, shared Jackson `ObjectMapper`, Tes
     │   │   │   ├── projection/package-info.java
     │   │   │   └── snapshot/package-info.java
     │   │   └── serialization/package-info.java
-    │   └── resources/.gitkeep
+    │   └── resources
+    │       ├── .gitkeep
+    │       └── db/migration
+    │           ├── V1__audit_log.sql
+    │           ├── V2__snapshots.sql
+    │           └── V3__projection.sql
     └── test
         └── java/com/timetravel/replay/.gitkeep
 ```
@@ -59,14 +70,14 @@ Everything beyond WBS 1.2 (Flyway migrations, shared Jackson `ObjectMapper`, Tes
 | `persistence.snapshot` | Placeholder (Planned: 3.0) | Gzip-compressed snapshot persistence and SHA-256 hash verification. |
 | `persistence.projection` | Placeholder (Planned: 3.0) | Optional read-model projection tables with optimistic concurrency checks. |
 | `serialization` | Placeholder (Planned: 1.4 / 2.7) | Shared canonical Jackson `ObjectMapper` configuration and state hashing. |
-| `config` | Implemented (1.2); Planned: 1.3 | Datasource, HikariCP connection pool, dedicated non-pooled `GET_LOCK` lease connection factory (`DatabaseConfig`), and environment configuration. |
+| `config` | Implemented (1.2–1.3) | Datasource, HikariCP connection pool, dedicated non-pooled `GET_LOCK` lease connection factory (`DatabaseConfig`), Flyway migration runner (`DatabaseMigration`), and environment configuration. |
 
 ## Getting Started (Current Skeleton)
 
 ### Prerequisites
 
 - **JDK 21+** (the project compiles with `--release 21` to enforce Java 21 API and bytecode compatibility).
-- **Maven** is required to resolve the HikariCP and MySQL Connector/J dependencies introduced in WBS 1.2.
+- **Maven** is required to resolve the HikariCP, MySQL Connector/J, and Flyway dependencies introduced in WBS 1.2–1.3.
 
 ### Build and Run with `javac` / `java` (no Maven required)
 
@@ -112,7 +123,7 @@ All upcoming modules are designed to preserve six core invariants:
 
 | Module | Status | Scope |
 | --- | --- | --- |
-| **1.0 Foundation & environment** | **In Progress (1.1–1.2 done)** | Maven + Java 21 package layout (**1.1**), HikariCP pooling & lease separation (**1.2**), Flyway migrations `V1`–`V3` (1.3), canonical Jackson `ObjectMapper` (1.4), JUnit 5 + Testcontainers (MySQL 8) + jqwik harness (1.5). |
+| **1.0 Foundation & environment** | **In Progress (1.1–1.3 done)** | Maven + Java 21 package layout (**1.1**), HikariCP pooling & lease separation (**1.2**), Flyway migrations `V1`–`V3` (**1.3**), canonical Jackson `ObjectMapper` (1.4), JUnit 5 + Testcontainers (MySQL 8) + jqwik harness (1.5). |
 | **2.0 Domain model** | Planned | Immutable state records, sealed `Event` records (`ItemCreated`, `ItemUpdated`, `ItemDeleted`), pure reducer, `inverse()`, logical type registry, upcaster chain, SHA-256 state hash. |
 | **3.0 Persistence layer** | Planned | Append-only `audit_log` (`LONGTEXT` payloads, idempotency key, `DO`/`UNDO`/`REDO`), gzipped `snapshots` with hashes, optional projections, split DB privileges, `AuditLogDao`, `SnapshotStore`, `ProjectionDao`. |
 | **4.0 Command layer** | Planned | `Command.prepare(TxContext)` under `SELECT ... FOR UPDATE`, deterministic freezing (UUIDv7, microsecond-truncated UTC timestamps), concrete commands, error types, `command_id` idempotency. |
