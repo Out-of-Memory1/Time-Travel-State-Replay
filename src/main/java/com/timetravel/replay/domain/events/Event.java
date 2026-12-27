@@ -41,4 +41,19 @@ public sealed interface Event permits ItemCreated, ItemUpdated, ItemDeleted {
      * Returns the positive schema version of this event payload.
      */
     int payloadVersion();
+
+    /**
+     * Returns the deterministic compensating event that reverses this event's
+     * state transition (WBS 2.4).
+     *
+     * <p>Implementations preserve {@code eventId}, {@code targetId},
+     * {@code actorId}, {@code payloadVersion}, and the microsecond-truncated
+     * {@code occurredAt} timestamp without reading any clock, performing I/O,
+     * or using randomness.
+     *
+     * @return compensating {@link Event} that restores the prior state
+     * @throws UnsupportedOperationException if this event cannot be reversed by
+     *                                       a single {@link Event}
+     */
+    Event inverse();
 }

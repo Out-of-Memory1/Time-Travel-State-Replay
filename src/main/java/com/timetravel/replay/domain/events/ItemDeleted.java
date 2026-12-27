@@ -100,4 +100,37 @@ public record ItemDeleted(
         occurredAt = occurredAt.truncatedTo(ChronoUnit.MICROS);
         deletedSubtree = List.copyOf(copied);
     }
+
+    /**
+     * Returns an {@link ItemCreated} event restoring the deleted item when
+     * {@code deletedSubtree} contains a single node, preserving
+     * {@code eventId}, {@code targetId}, {@code actorId}, {@code occurredAt}
+     * (microsecond precision), and {@code payloadVersion} deterministically.
+     *
+     * <p>For multi-node subtrees ({@code deletedSubtree.size() > 1}), a single
+     * {@link ItemCreated} event cannot restore all deleted descendants, so this
+     * method throws {@link UnsupportedOperationException}. Multi-node
+     * restoration must emit one {@link ItemCreated} per node in parent-first
+     * order at a higher layer.
+     *
+     * @throws UnsupportedOperationException if {@code deletedSubtree.size() > 1}
+     */
+    @Override
+    public ItemCreated inverse() {
+        if (deletedSubtree.size() != 1) {
+            throw new UnsupportedOperationException(
+                    "Cannot invert ItemDeleted for a multi-node subtree of size "
+                            + deletedSubtree.size()
+                            + " as a single ItemCreated event; restore descendants in parent-first order"
+            );
+        }
+        return new ItemCreated(
+                eventId,
+                targetId,
+                actorId,
+                occurredAt,
+                payloadVersion,
+                deletedSubtree.getFirst()
+        );
+    }
 }

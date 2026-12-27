@@ -4,6 +4,7 @@ import com.timetravel.replay.domain.state.ItemState;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -53,6 +54,28 @@ public record ItemCreated(
                 item.attributes(),
                 item.version(),
                 item.updatedAt()
+        );
+    }
+
+    /**
+     * Returns an {@link ItemDeleted} event capturing the created item as a
+     * single-node {@code deletedSubtree}, preserving {@code eventId},
+     * {@code targetId}, {@code actorId}, {@code occurredAt} (microsecond
+     * precision), and {@code payloadVersion} deterministically.
+     *
+     * <p>Consistent with {@link ItemDeleted} validation rules, this throws
+     * {@link IllegalArgumentException} if the created item self-references via
+     * {@code parentId}.
+     */
+    @Override
+    public ItemDeleted inverse() {
+        return new ItemDeleted(
+                eventId,
+                targetId,
+                actorId,
+                occurredAt,
+                payloadVersion,
+                List.of(item)
         );
     }
 }

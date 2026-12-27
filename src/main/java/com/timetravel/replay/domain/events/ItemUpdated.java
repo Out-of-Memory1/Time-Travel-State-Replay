@@ -74,4 +74,23 @@ public record ItemUpdated(
                 after.updatedAt()
         );
     }
+
+    /**
+     * Returns an {@link ItemUpdated} event with {@code before} and
+     * {@code after} swapped, preserving {@code eventId}, {@code targetId},
+     * {@code actorId}, {@code occurredAt} (microsecond precision), and
+     * {@code payloadVersion} deterministically.
+     */
+    @Override
+    public ItemUpdated inverse() {
+        return new ItemUpdated(
+                eventId,
+                targetId,
+                actorId,
+                occurredAt,
+                payloadVersion,
+                after,
+                before
+        );
+    }
 }
