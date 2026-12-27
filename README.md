@@ -2,9 +2,9 @@
 
 An event-sourced Java 21 backend core backed by MySQL 8, designed so an append-only audit log is the single source of truth for live state, undo/redo history, snapshots, and historical "as-of" queries.
 
-## Current Status (WBS 1.1–1.5, 2.1–2.7, 3.1–3.4 — In Progress)
+## Current Status (WBS 1.1–1.5, 2.1–2.7, 3.1–3.5 — In Progress)
 
-**WBS 1.1 (project structure)**, **WBS 1.2 (connection pooling & lease separation)**, **WBS 1.3 (Flyway SQL migrations V1–V3)**, **WBS 1.4 (shared canonical Jackson `ObjectMapper`)**, **WBS 1.5 (MySQL 8 Testcontainers smoke test & jqwik property verification)**, **WBS 2.1 (immutable domain state records)**, **WBS 2.2 (sealed domain event records)**, **WBS 2.3 (pure state reducer)**, **WBS 2.4 (inverse events)**, **WBS 2.5 (logical event type registry)**, **WBS 2.6 (upcaster chain)**, **WBS 2.7 (canonical SHA-256 state hashing)**, **WBS 3.1 (`audit_log` DDL)**, **WBS 3.2 (`snapshots` DDL)**, **WBS 3.3 (domain projection DDL)**, and **WBS 3.4 (split MySQL 8 database privileges)** are implemented (Modules 1.0 and 2.0 complete; Module 3.0 in progress with WBS 3.1–3.4 implemented and awaiting live MySQL 8 / Testcontainers verification once Docker Desktop is started):
+**WBS 1.1 (project structure)**, **WBS 1.2 (connection pooling & lease separation)**, **WBS 1.3 (Flyway SQL migrations V1–V3)**, **WBS 1.4 (shared canonical Jackson `ObjectMapper`)**, **WBS 1.5 (MySQL 8 Testcontainers smoke test & jqwik property verification)**, **WBS 2.1 (immutable domain state records)**, **WBS 2.2 (sealed domain event records)**, **WBS 2.3 (pure state reducer)**, **WBS 2.4 (inverse events)**, **WBS 2.5 (logical event type registry)**, **WBS 2.6 (upcaster chain)**, **WBS 2.7 (canonical SHA-256 state hashing)**, **WBS 3.1 (`audit_log` DDL)**, **WBS 3.2 (`snapshots` DDL)**, **WBS 3.3 (domain projection DDL)**, **WBS 3.4 (split MySQL 8 database privileges)**, and **WBS 3.5 (`AuditLogDao`)** are implemented (Modules 1.0 and 2.0 complete; Module 3.0 in progress with WBS 3.1–3.5 implemented and awaiting live MySQL 8 / Testcontainers verification once Docker Desktop is started):
 
 - Maven project configuration ([pom.xml](pom.xml)) targeting Java 21 (`maven.compiler.release = 21`, UTF-8, `maven-compiler-plugin` `3.13.0`, `maven-surefire-plugin` `3.5.2`), with runtime dependencies **HikariCP `5.1.0`**, **MySQL Connector/J `8.4.0`**, **Flyway `10.20.1`** (`flyway-core` and `flyway-mysql`), and **Jackson `2.15.2`** (`jackson-databind` and `jackson-datatype-jsr310`), plus test-scoped dependencies **JUnit 5 `5.11.4`** (`junit-jupiter`), **Testcontainers `1.21.4`** (`mysql` and `junit-jupiter`), and **jqwik `1.9.2`**.
 - Base package `com.timetravel.replay` with a minimal [App.java](src/main/java/com/timetravel/replay/App.java) entrypoint.
@@ -41,9 +41,19 @@ An event-sourced Java 21 backend core backed by MySQL 8, designed so an append-o
   - [EventUpcasterChain.java](src/main/java/com/timetravel/replay/domain/events/EventUpcasterChain.java) — immutable upcaster chain keyed by logical event type (from `EventTypeRegistry`) that upgrades older JSON payloads step-by-step (`v1 -> v2 -> ... -> currentVersion`) before deserializing into the target `Event` record. Uses `CanonicalObjectMapper.get()` with a derived `ObjectReader` configured with `JsonNodeFactory.withExactBigDecimals(true)` so `BigDecimal` scale, ISO-8601 `Instant`, alphabetical ordering, and disabled default typing are preserved without mutating the shared mapper. Exposes `defaultChain()`, `builder()`, `builder(EventTypeRegistry)`, `registry()`, `currentVersionOf(String)`, `registeredTypes()`, `hasUpcaster(String, int)`, `upcastPayload(...)`, and `deserialize(...)` with no `get*`/`is*` helpers. Fails loudly on null/blank/unregistered types, non-positive/future/downgrade/skip versions, header-vs-payload `payloadVersion` mismatches, duplicate registrations, null upcaster results, and version-chain gaps.
 - Pure state reducer under `src/main/java/com/timetravel/replay/domain/reducer/` (**WBS 2.3**):
   - [StateReducer.java](src/main/java/com/timetravel/replay/domain/reducer/StateReducer.java) — `public final class` exposing pure static `apply(EngineState, Event)` with no I/O, clock access, randomness, or mutation of input state or event. Dispatches via an exhaustive Java 21 `switch` expression over sealed `Event` (no `default` branch), performs null checks on `state` and `event`, validates `ItemCreated` target/item ID match and rejects duplicates, verifies `ItemUpdated` target exists and matches `event.before()`, verifies `ItemDeleted` captures exist and match current state, and rejects incomplete subtree deletions that would leave any remaining item referencing a deleted parent (`IllegalStateException`).
-- Test harness under `src/test/java/com/timetravel/replay/` (**WBS 1.5, 2.1–2.7, 3.4**):
+- Append-only audit log persistence under `src/main/java/com/timetravel/replay/persistence/audit/` (**WBS 3.5**):
+  - [EntryKind.java](src/main/java/com/timetravel/replay/persistence/audit/EntryKind.java) — enum mapping `audit_log.entry_kind` (`DO`, `UNDO`, `REDO`) with `requiresRefLogId()` and `fromDatabaseValue(String)` helpers and no `get*`/`is*` methods.
+  - [NewAuditLogEntry.java](src/main/java/com/timetravel/replay/persistence/audit/NewAuditLogEntry.java) — immutable write-side record (`commandId`, `entryKind`, nullable `refLogId`, `Event event`, microsecond-truncated UTC `createdAt`, and optional 32-byte `prevHash`/`rowHash` defensively cloned with value-based `equals`/`hashCode`), exposing `ofDo(...)`, `ofUndo(...)`, `ofRedo(...)`, and `withHashes(...)` factories and enforcing `DO -> refLogId == null`, `UNDO`/`REDO -> refLogId > 0`, `SMALLINT` `payloadVersion` bounds, and `VARCHAR(64)` `actorId` bounds.
+  - [AuditLogEntry.java](src/main/java/com/timetravel/replay/persistence/audit/AuditLogEntry.java) — immutable persisted row record preserving both exact stored columns (`logId`, `commandId`, `entryKind`, `refLogId`, logical `eventType`, stored `payloadVersion`, `targetId`, `actorId`, raw `LONGTEXT` `payload`, UTC microsecond `createdAt`, defensively cloned `prevHash`/`rowHash`) and the deserialized/upcasted `Event`, rejecting FQCN `eventType` values and declaring no `get*`/`is*` methods.
+  - [AuditLogDao.java](src/main/java/com/timetravel/replay/persistence/audit/AuditLogDao.java) — append-only DAO backed by `DataSource` and `EventUpcasterChain` (default `DEFAULT_CURSOR_FETCH_SIZE = 1_000`), executing only `INSERT` and `SELECT` statements in compliance with `mysql_grants.sql`:
+    - **`append(Connection, NewAuditLogEntry)`** — participates in the caller's open transaction without committing, rolling back, or closing `Connection`; resolves stable logical `event_type` names via `EventTypeRegistry` (never FQCNs); rejects future `payloadVersion` values exceeding `EventUpcasterChain.currentVersionOf(...)`; serializes canonical `LONGTEXT` JSON via `CanonicalObjectMapper.get()`; encodes `BINARY(16)` big-endian UUIDs (`uuidToBytes` / `bytesToUuid`) and explicit UTC `DATETIME(6)` timestamps; and handles duplicate `command_id` idempotently (`ER_DUP_ENTRY` / `23000`) by looking up and returning the existing `log_id` on the same `Connection` via `SELECT` (with `FOR SHARE` MVCC fallback and no `UPDATE` privilege required).
+    - **`readAfter(long)` / `readAfter(Connection, long)`** — streams rows strictly ordered by `WHERE log_id > ? ORDER BY log_id ASC` (`0L` genesis sentinel supported) using `ResultSet.TYPE_FORWARD_ONLY`, `ResultSet.CONCUR_READ_ONLY`, and a positive `fetchSize` so MySQL Connector/J (`useCursorFetch=true`) streams server-side cursor batches with bounded heap usage, verifying strict monotonic `log_id` progression and closing JDBC resources deterministically on EOF, error, or `Stream.close()`.
+    - **`findById(long)` / `findById(Connection, long)`** and **`findByCommandId(UUID)` / `findByCommandId(Connection, UUID)`** — single-row `Optional<AuditLogEntry>` lookups deserializing and upcasting stored payloads through `EventUpcasterChain`.
+- Test harness under `src/test/java/com/timetravel/replay/` (**WBS 1.5, 2.1–2.7, 3.4–3.5**):
   - [FoundationSmokeTest.java](src/test/java/com/timetravel/replay/FoundationSmokeTest.java) — Testcontainers `mysql:8.0` smoke test verifying Flyway `V1`–`V3` migrations apply cleanly and idempotently, pooled `HikariDataSource` and non-pooled `openLeaseConnection()` open distinct MySQL sessions (`CONNECTION_ID()` and `GET_LOCK`), and canonical JSON round-trips byte-for-byte through `audit_log.payload` (`LONGTEXT`) with `CanonicalObjectMapper.get()`.
   - [DatabasePrivilegesTest.java](src/test/java/com/timetravel/replay/persistence/DatabasePrivilegesTest.java) — Testcontainers `mysql:8.0` privilege test (`@Testcontainers(disabledWithoutDocker = true)`) applying [mysql_grants.sql](src/main/resources/db/grants/mysql_grants.sql) after Flyway `V1`–`V3` migrations and verifying that the app user can `INSERT`/`SELECT` (including `LAST_INSERT_ID()` / `log_id` readback) on `audit_log` while `UPDATE` and `DELETE` fail (`1142`), has full CRUD on `items`, can `SELECT`/`INSERT`/`UPDATE` (but not `DELETE`) on `snapshots`, and that the maintenance user owns `DELETE` on `snapshots` while lacking `audit_log` read and `snapshots` update privileges. Skipped automatically when Docker is unavailable.
+  - [AuditLogDaoTest.java](src/test/java/com/timetravel/replay/persistence/audit/AuditLogDaoTest.java) — 6 offline JUnit 5 unit tests and 4 jqwik property tests (1,000 tries each) verifying entry validation/defensive `byte[]` cloning, `LONGTEXT` canonical JSON storage, explicit UTC `DATETIME(6)` microsecond binding across non-UTC JVM timezones, big-endian `BINARY(16)` UUID round-trips and unsigned byte ordering, logical `event_type` enforcement (never FQCNs), duplicate `command_id` idempotency (`INSERT`/`SELECT`-only, including `FOR SHARE` fallback and unrelated error propagation), `v1 -> v2` upcasting on read, cursor-fetch configuration (`TYPE_FORWARD_ONLY`, `CONCUR_READ_ONLY`, positive `fetchSize`) with lazy 50,000-row streaming and deterministic resource cleanup, and absence of public `get*`/`is*` methods.
+  - [AuditLogDaoIntegrationTest.java](src/test/java/com/timetravel/replay/persistence/audit/AuditLogDaoIntegrationTest.java) — 3 Docker-gated Testcontainers `mysql:8.0` integration tests (`@Testcontainers(disabledWithoutDocker = true)`) running through the least-privilege `mysql_grants.sql` app user (`INSERT, SELECT` on `audit_log`, no `UPDATE` or `DELETE`) and `HikariDataSource` (`useCursorFetch=true`), verifying canonical `LONGTEXT`/`BINARY(16)`/UTC `DATETIME(6)` round-trips across `DO`/`UNDO`/`REDO`, duplicate `command_id` idempotency and rollback behavior, multi-batch server-side cursor streaming (`readAfter`) in strict `log_id` order on a single-connection pool, and `v1 -> v2` payload upcasting. Skipped automatically when Docker is unavailable.
   - [CanonicalObjectMapperPropertyTest.java](src/test/java/com/timetravel/replay/serialization/CanonicalObjectMapperPropertyTest.java) — jqwik property tests verifying map key insertion order does not affect canonical JSON and record round-trips (`String`, `BigDecimal`, microsecond-truncated `Instant`, `Map<String, String>`) are lossless and deterministic (1,000 tries each).
   - [StateHasherTest.java](src/test/java/com/timetravel/replay/serialization/StateHasherTest.java) — 7 JUnit 5 unit tests and 4 jqwik property tests (1,000 tries each) verifying known empty-genesis SHA-256, canonical JSON parity with `CanonicalObjectMapper.get()`, fresh digest byte arrays, byte/hex consistency, map insertion-order invariance, mutation sensitivity (including `BigDecimal` scale and tag ordering), null/length validation, and absence of `get*`/`is*` helpers on `StateHasher`, `EngineState`, and `ItemState`.
   - [StateImmutabilityAndSerializationTest.java](src/test/java/com/timetravel/replay/domain/state/StateImmutabilityAndSerializationTest.java) — 4 JUnit 5 unit tests and 2 jqwik property tests (1,000 tries each) verifying defensive copying, unmodifiability, invalid-input rejection, microsecond truncation, canonical JSON formatting/ordering, lossless round-trips, and map insertion-order invariance for `ItemState` and `EngineState`.
@@ -54,7 +64,7 @@ An event-sourced Java 21 backend core backed by MySQL 8, designed so an append-o
   - [StateReducerTest.java](src/test/java/com/timetravel/replay/domain/reducer/StateReducerTest.java) — 8 JUnit 5 unit tests and 4 jqwik property tests (1,000 tries each) verifying null rejection, duplicate/missing/mismatched validation, orphan-parent rejection on incomplete subtree deletion, exhaustiveness across `Event.class.getPermittedSubclasses()`, determinism, input immutability, and create-then-delete subtree restoration.
 - [.gitignore](.gitignore) configured for Maven, compiled artifacts, IDE metadata, and OS files.
 
-Everything beyond WBS 3.4 (Module 3.0 DAOs, commands, single-writer engine, time-travel queries, and lease watcher) is **Planned** and not yet implemented.
+Everything beyond WBS 3.5 (`SnapshotStore`, `ProjectionDao`, commands, single-writer engine, time-travel queries, and lease watcher) is **Planned** and not yet implemented.
 
 ## Project Structure
 
@@ -91,7 +101,12 @@ Everything beyond WBS 3.4 (Module 3.0 DAOs, commands, single-writer engine, time
     │   │   │       └── package-info.java
     │   │   ├── engine/package-info.java
     │   │   ├── persistence
-    │   │   │   ├── audit/package-info.java
+    │   │   │   ├── audit
+    │   │   │   │   ├── AuditLogDao.java
+    │   │   │   │   ├── AuditLogEntry.java
+    │   │   │   │   ├── EntryKind.java
+    │   │   │   │   ├── NewAuditLogEntry.java
+    │   │   │   │   └── package-info.java
     │   │   │   ├── projection/package-info.java
     │   │   │   └── snapshot/package-info.java
     │   │   └── serialization
@@ -122,7 +137,10 @@ Everything beyond WBS 3.4 (Module 3.0 DAOs, commands, single-writer engine, time
             │   └── state
             │       └── StateImmutabilityAndSerializationTest.java
             ├── persistence
-            │   └── DatabasePrivilegesTest.java
+            │   ├── DatabasePrivilegesTest.java
+            │   └── audit
+            │       ├── AuditLogDaoIntegrationTest.java
+            │       └── AuditLogDaoTest.java
             └── serialization
                 ├── CanonicalObjectMapperPropertyTest.java
                 └── StateHasherTest.java
@@ -137,7 +155,7 @@ Everything beyond WBS 3.4 (Module 3.0 DAOs, commands, single-writer engine, time
 | `domain.reducer` | Implemented (2.3) | Single pure `StateReducer.apply(EngineState, Event)` function shared by live execution, replay, and time travel. |
 | `command` | Placeholder (Planned: 4.0) | Command contracts, concrete commands, and validation/conflict error types. |
 | `engine` | Placeholder (Planned: 5.0–6.0) | Single-writer `CommandManager`, transaction boundary, undo/redo stacks, and rehydration. |
-| `persistence.audit` | DDL & grants implemented (3.1, 3.4); DAO planned | `audit_log` schema defined in `V1__audit_log.sql` with append-only `INSERT, SELECT` grants in `mysql_grants.sql`; `AuditLogDao` and cursor-based streaming reads planned for later in Module 3.0. |
+| `persistence.audit` | Implemented (3.1, 3.4, 3.5) | `audit_log` schema (`V1__audit_log.sql`), append-only `INSERT, SELECT` grants (`mysql_grants.sql`), immutable `EntryKind` / `NewAuditLogEntry` / `AuditLogEntry` models, and `AuditLogDao` (idempotent `append`, `findById` / `findByCommandId`, and cursor-backed `readAfter` streaming). |
 | `persistence.snapshot` | DDL & grants implemented (3.2, 3.4); DAO planned | `snapshots` schema defined in `V2__snapshots.sql` (`last_log_id NOT NULL UNIQUE` with `0` sentinel, gzipped `LONGBLOB` `state_blob`, SHA-256 `state_hash`) with split app/maintenance grants in `mysql_grants.sql` (and documented optional `snapshot_writer` role); `SnapshotStore` and hash verification on load planned for later in Module 3.0. |
 | `persistence.projection` | DDL & grants implemented (3.3, 3.4); DAO planned | Optional read-model `items` projection schema defined in `V3__projection.sql` (app-generated `BINARY(16)` `id`, `version` for optimistic concurrency, no `AUTO_INCREMENT`, no `DEFAULT CURRENT_TIMESTAMP`, no triggers) with app CRUD grants in `mysql_grants.sql`; `ProjectionDao` planned for later in Module 3.0. |
 | `serialization` | Implemented (1.4, 2.7) | Shared canonical Jackson `ObjectMapper` configuration (`CanonicalObjectMapper`) and deterministic SHA-256 state hashing (`StateHasher`). |
@@ -187,7 +205,7 @@ Requires a running Docker daemon for `FoundationSmokeTest` (Testcontainers `mysq
 mvn test
 ```
 
-Latest offline test result (67 passed, 0 failures, 0 errors, 3 skipped — `FoundationSmokeTest` excluded and `DatabasePrivilegesTest` auto-skipped because Docker is unavailable):
+Latest offline test result (77 passed, 0 failures, 0 errors, 6 skipped — `FoundationSmokeTest` excluded and `DatabasePrivilegesTest` + `AuditLogDaoIntegrationTest` auto-skipped because Docker is unavailable):
 
 ```text
 Tests run: 5, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.events.EventImmutabilityAndSerializationTest (JUnit)
@@ -196,6 +214,8 @@ Tests run: 5, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain
 Tests run: 5, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.events.EventUpcasterChainTest (JUnit)
 Tests run: 8, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.reducer.StateReducerTest (JUnit)
 Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.state.StateImmutabilityAndSerializationTest (JUnit)
+Tests run: 3, Failures: 0, Errors: 0, Skipped: 3 -- com.timetravel.replay.persistence.audit.AuditLogDaoIntegrationTest (Testcontainers, Docker unavailable)
+Tests run: 6, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.persistence.audit.AuditLogDaoTest (JUnit)
 Tests run: 3, Failures: 0, Errors: 0, Skipped: 3 -- com.timetravel.replay.persistence.DatabasePrivilegesTest (Testcontainers, Docker unavailable)
 Tests run: 7, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.serialization.StateHasherTest (JUnit)
 Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.events.EventImmutabilityAndSerializationTest (jqwik, 1,000 tries each)
@@ -204,16 +224,17 @@ Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain
 Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.events.EventUpcasterChainTest (jqwik, 1,000 tries each)
 Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.reducer.StateReducerTest (jqwik, 1,000 tries each)
 Tests run: 2, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.state.StateImmutabilityAndSerializationTest (jqwik, 1,000 tries each)
+Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.persistence.audit.AuditLogDaoTest (jqwik, 1,000 tries each)
 Tests run: 2, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.serialization.CanonicalObjectMapperPropertyTest (jqwik, 1,000 tries each)
 Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.serialization.StateHasherTest (jqwik, 1,000 tries each)
 
-Tests run: 70, Failures: 0, Errors: 0, Skipped: 3
+Tests run: 83, Failures: 0, Errors: 0, Skipped: 6
 BUILD SUCCESS
 ```
 
 *(Note: During initial WBS 2.3 verification, jqwik's `creatingThenDeletingSubtreeRestoresPriorState` generated a pre-existing item whose `parentId` matched an ID inside the newly created subtree, which `StateReducer` properly rejected as an orphan hazard. The test precondition was tightened to exclude that case before the passing 29/29 run.)*
 
-`FoundationSmokeTest` (3/3 in WBS 1.5) and live MySQL 8 / Testcontainers verification for `V1__audit_log.sql` (WBS 3.1), `V2__snapshots.sql` (WBS 3.2), `V3__projection.sql` (WBS 3.3), and `DatabasePrivilegesTest` (WBS 3.4) will run locally once Docker Desktop is started via `mvn test`.
+`FoundationSmokeTest` (3/3 in WBS 1.5) and live MySQL 8 / Testcontainers verification for `V1__audit_log.sql` (WBS 3.1), `V2__snapshots.sql` (WBS 3.2), `V3__projection.sql` (WBS 3.3), `DatabasePrivilegesTest` (WBS 3.4), and `AuditLogDaoIntegrationTest` (WBS 3.5) will run locally once Docker Desktop is started via `mvn test`.
 
 ## Planned Architecture & Invariants
 
@@ -232,7 +253,7 @@ All upcoming modules are designed to preserve six core invariants:
 | --- | --- | --- |
 | **1.0 Foundation & environment** | **Complete (1.1–1.5 done)** | Maven + Java 21 package layout (**1.1**), HikariCP pooling & lease separation (**1.2**), Flyway migrations `V1`–`V3` (**1.3**), canonical Jackson `ObjectMapper` (**1.4**), JUnit 5 + Testcontainers (MySQL 8) + jqwik harness (**1.5**). |
 | **2.0 Domain model** | **Complete (2.1–2.7 done)** | Immutable state records (**2.1**), sealed `Event` records (`ItemCreated`, `ItemUpdated`, `ItemDeleted`) (**2.2**), pure reducer (**2.3**), `inverse()` (**2.4**), logical type registry (**2.5**), upcaster chain (**2.6**), SHA-256 state hash (**2.7**). |
-| **3.0 Persistence layer** | **In Progress (3.1–3.4 done; live MySQL verification pending Docker)** | Append-only `audit_log` DDL (`V1__audit_log.sql`: `LONGTEXT` payloads, idempotency key, `DO`/`UNDO`/`REDO`, `idx_target_history`, `idx_created_at`) (**3.1**), `snapshots` DDL (`V2__snapshots.sql`: `last_log_id NOT NULL UNIQUE` with `0` sentinel, `state_blob LONGBLOB`, `state_hash BINARY(32)`, `undo_stack`/`redo_stack`) (**3.2**), domain projection DDL (`V3__projection.sql`: `items` table with app-generated `BINARY(16)` `id`, `version` for optimistic concurrency, no `AUTO_INCREMENT`, no `DEFAULT CURRENT_TIMESTAMP`, no triggers) (**3.3**), and split MySQL 8 privileges (`mysql_grants.sql` + `DatabasePrivilegesTest`) (**3.4**); remaining: `AuditLogDao`, `SnapshotStore`, `ProjectionDao`. |
+| **3.0 Persistence layer** | **In Progress (3.1–3.5 done; live MySQL verification pending Docker)** | Append-only `audit_log` DDL (`V1__audit_log.sql`: `LONGTEXT` payloads, idempotency key, `DO`/`UNDO`/`REDO`, `idx_target_history`, `idx_created_at`) (**3.1**), `snapshots` DDL (`V2__snapshots.sql`: `last_log_id NOT NULL UNIQUE` with `0` sentinel, `state_blob LONGBLOB`, `state_hash BINARY(32)`, `undo_stack`/`redo_stack`) (**3.2**), domain projection DDL (`V3__projection.sql`: `items` table with app-generated `BINARY(16)` `id`, `version` for optimistic concurrency, no `AUTO_INCREMENT`, no `DEFAULT CURRENT_TIMESTAMP`, no triggers) (**3.3**), split MySQL 8 privileges (`mysql_grants.sql` + `DatabasePrivilegesTest`) (**3.4**), and `AuditLogDao` (idempotent `append`, `findById`/`findByCommandId`, cursor-backed `readAfter` streaming) (**3.5**); remaining: `SnapshotStore`, `ProjectionDao`. |
 | **4.0 Command layer** | Planned | `Command.prepare(TxContext)` under `SELECT ... FOR UPDATE`, deterministic freezing (UUIDv7, microsecond-truncated UTC timestamps), concrete commands, error types, `command_id` idempotency. |
 | **5.0 Execution engine** | Planned | Single-writer `CommandManager`, commit-first write path, dirty-state gate on unknown commit outcomes, compensating undo/redo, bounded `ArrayDeque` stacks, snapshot trigger policy. |
 | **6.0 Rehydration & time travel** | Planned | Startup boot from snapshot + log tail, readiness gate, projection reconciliation, read-only `stateAt(logId)` / `stateAt(Instant)` and `historyOf(targetId)`, jqwik parity property suite. |
