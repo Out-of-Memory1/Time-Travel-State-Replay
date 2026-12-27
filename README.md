@@ -2,9 +2,9 @@
 
 An event-sourced Java 21 backend core backed by MySQL 8, designed so an append-only audit log is the single source of truth for live state, undo/redo history, snapshots, and historical "as-of" queries.
 
-## Current Status (WBS 1.1–1.5, 2.1–2.5 — Complete)
+## Current Status (WBS 1.1–1.5, 2.1–2.6 — Complete)
 
-**WBS 1.1 (project structure)**, **WBS 1.2 (connection pooling & lease separation)**, **WBS 1.3 (Flyway SQL migrations V1–V3)**, **WBS 1.4 (shared canonical Jackson `ObjectMapper`)**, **WBS 1.5 (MySQL 8 Testcontainers smoke test & jqwik property verification)**, **WBS 2.1 (immutable domain state records)**, **WBS 2.2 (sealed domain event records)**, **WBS 2.3 (pure state reducer)**, **WBS 2.4 (inverse events)**, and **WBS 2.5 (logical event type registry)** are implemented and verified:
+**WBS 1.1 (project structure)**, **WBS 1.2 (connection pooling & lease separation)**, **WBS 1.3 (Flyway SQL migrations V1–V3)**, **WBS 1.4 (shared canonical Jackson `ObjectMapper`)**, **WBS 1.5 (MySQL 8 Testcontainers smoke test & jqwik property verification)**, **WBS 2.1 (immutable domain state records)**, **WBS 2.2 (sealed domain event records)**, **WBS 2.3 (pure state reducer)**, **WBS 2.4 (inverse events)**, **WBS 2.5 (logical event type registry)**, and **WBS 2.6 (upcaster chain)** are implemented and verified:
 
 - Maven project configuration ([pom.xml](pom.xml)) targeting Java 21 (`maven.compiler.release = 21`, UTF-8, `maven-compiler-plugin` `3.13.0`, `maven-surefire-plugin` `3.5.2`), with runtime dependencies **HikariCP `5.1.0`**, **MySQL Connector/J `8.4.0`**, **Flyway `10.20.1`** (`flyway-core` and `flyway-mysql`), and **Jackson `2.15.2`** (`jackson-databind` and `jackson-datatype-jsr310`), plus test-scoped dependencies **JUnit 5 `5.11.4`** (`junit-jupiter`), **Testcontainers `1.21.4`** (`mysql` and `junit-jupiter`), and **jqwik `1.9.2`**.
 - Base package `com.timetravel.replay` with a minimal [App.java](src/main/java/com/timetravel/replay/App.java) entrypoint.
@@ -26,25 +26,28 @@ An event-sourced Java 21 backend core backed by MySQL 8, designed so an append-o
 - Immutable domain state records under `src/main/java/com/timetravel/replay/domain/state/` (**WBS 2.1**):
   - [ItemState.java](src/main/java/com/timetravel/replay/domain/state/ItemState.java) — immutable Java 21 record representing a single item (`id`, nullable `parentId`, `name`, `BigDecimal` `amount`, `List<String>` `tags`, `Map<String, String>` `attributes`, `long` `version`, `Instant` `updatedAt`), with compact constructor validation (non-null checks, non-blank `name`, `version >= 0`), defensive copies via `List.copyOf()` and `Map.copyOf()`, and `ChronoUnit.MICROS` truncation on `updatedAt` for MySQL `DATETIME(6)` compatibility.
   - [EngineState.java](src/main/java/com/timetravel/replay/domain/state/EngineState.java) — immutable root aggregate record holding `Map<UUID, ItemState>` `items` defensively copied via `Map.copyOf()`, exposing `empty()`, `findItem(UUID)`, and `size()` helpers (avoiding `get*`/`is*` method names that would alter canonical JSON output).
-- Sealed domain event records, inverse transitions, and logical type registry under `src/main/java/com/timetravel/replay/domain/events/` (**WBS 2.2, 2.4, 2.5**):
+- Sealed domain event records, inverse transitions, logical type registry, and upcaster chain under `src/main/java/com/timetravel/replay/domain/events/` (**WBS 2.2, 2.4, 2.5, 2.6**):
   - [Event.java](src/main/java/com/timetravel/replay/domain/events/Event.java) — sealed interface permitting `ItemCreated`, `ItemUpdated`, and `ItemDeleted`, declaring accessors `eventId()`, `targetId()`, `actorId()`, `occurredAt()`, `payloadVersion()`, and deterministic `inverse()` with no `get*`/`is*` helpers so canonical JSON output stays deterministic.
   - [ItemCreated.java](src/main/java/com/timetravel/replay/domain/events/ItemCreated.java) — immutable record carrying a defensively copied `ItemState item`, validating non-null fields, non-blank `actorId`, `payloadVersion >= 1`, `targetId` matching `item.id()`, and truncating `occurredAt` to `ChronoUnit.MICROS`. `inverse()` returns a single-node `ItemDeleted` preserving `eventId`, `targetId`, `actorId`, `occurredAt`, and `payloadVersion` (rejecting self-referencing items consistently with `ItemDeleted`).
   - [ItemUpdated.java](src/main/java/com/timetravel/replay/domain/events/ItemUpdated.java) — immutable record capturing defensively copied `before` and `after` `ItemState` snapshots, validating shared audit fields, ensuring `targetId` matches both `before.id()` and `after.id()`, and truncating `occurredAt` to `ChronoUnit.MICROS`. `inverse()` returns an `ItemUpdated` with `before` and `after` swapped, preserving audit metadata.
   - [ItemDeleted.java](src/main/java/com/timetravel/replay/domain/events/ItemDeleted.java) — immutable record capturing the full `List<ItemState> deletedSubtree` (defensively copied via `List.copyOf()`), validating non-empty capture with no nulls or duplicate item IDs, subtree hierarchy consistency against nullable `ItemState.parentId()` (root may have `null` or external `parentId`; every descendant must reference a parent inside `deletedSubtree`), and truncating `occurredAt` to `ChronoUnit.MICROS`. `inverse()` returns an `ItemCreated` for single-node subtrees and throws `UnsupportedOperationException` for multi-node subtrees (which must be restored in parent-first order at a higher layer).
   - [EventTypeRegistry.java](src/main/java/com/timetravel/replay/domain/events/EventTypeRegistry.java) — immutable bidirectional registry mapping stable logical event names (`"item.created"`, `"item.updated"`, `"item.deleted"`) to permitted `Event` record classes without storing or resolving by fully qualified class names. Exposes `defaultRegistry()`, `builder()`, `resolve(String)`, `logicalNameOf(Class<? extends Event>)`, `logicalNameOf(Event)`, `containsName(String)`, `containsType(Class<? extends Event>)`, unmodifiable `registeredNames()`/`registeredTypes()` views, and `size()` with no `get*`/`is*` helpers. Fails loudly with `IllegalArgumentException` on null/blank/leading-or-trailing-whitespace names, unknown names, unregistered classes, FQCN registrations, or duplicates.
+  - [EventUpcaster.java](src/main/java/com/timetravel/replay/domain/events/EventUpcaster.java) — pure single-step schema migration interface converting an event JSON payload `ObjectNode` from `fromVersion()` to `toVersion()` (`fromVersion() + 1`) to handle renamed, added, or removed fields before deserialization, with no `get*`/`is*` helpers.
+  - [EventUpcasterChain.java](src/main/java/com/timetravel/replay/domain/events/EventUpcasterChain.java) — immutable upcaster chain keyed by logical event type (from `EventTypeRegistry`) that upgrades older JSON payloads step-by-step (`v1 -> v2 -> ... -> currentVersion`) before deserializing into the target `Event` record. Uses `CanonicalObjectMapper.get()` with a derived `ObjectReader` configured with `JsonNodeFactory.withExactBigDecimals(true)` so `BigDecimal` scale, ISO-8601 `Instant`, alphabetical ordering, and disabled default typing are preserved without mutating the shared mapper. Exposes `defaultChain()`, `builder()`, `builder(EventTypeRegistry)`, `registry()`, `currentVersionOf(String)`, `registeredTypes()`, `hasUpcaster(String, int)`, `upcastPayload(...)`, and `deserialize(...)` with no `get*`/`is*` helpers. Fails loudly on null/blank/unregistered types, non-positive/future/downgrade/skip versions, header-vs-payload `payloadVersion` mismatches, duplicate registrations, null upcaster results, and version-chain gaps.
 - Pure state reducer under `src/main/java/com/timetravel/replay/domain/reducer/` (**WBS 2.3**):
   - [StateReducer.java](src/main/java/com/timetravel/replay/domain/reducer/StateReducer.java) — `public final class` exposing pure static `apply(EngineState, Event)` with no I/O, clock access, randomness, or mutation of input state or event. Dispatches via an exhaustive Java 21 `switch` expression over sealed `Event` (no `default` branch), performs null checks on `state` and `event`, validates `ItemCreated` target/item ID match and rejects duplicates, verifies `ItemUpdated` target exists and matches `event.before()`, verifies `ItemDeleted` captures exist and match current state, and rejects incomplete subtree deletions that would leave any remaining item referencing a deleted parent (`IllegalStateException`).
-- Test harness under `src/test/java/com/timetravel/replay/` (**WBS 1.5, 2.1–2.5**):
+- Test harness under `src/test/java/com/timetravel/replay/` (**WBS 1.5, 2.1–2.6**):
   - [FoundationSmokeTest.java](src/test/java/com/timetravel/replay/FoundationSmokeTest.java) — Testcontainers `mysql:8.0` smoke test verifying Flyway `V1`–`V3` migrations apply cleanly and idempotently, pooled `HikariDataSource` and non-pooled `openLeaseConnection()` open distinct MySQL sessions (`CONNECTION_ID()` and `GET_LOCK`), and canonical JSON round-trips byte-for-byte through `audit_log.payload` (`LONGTEXT`) with `CanonicalObjectMapper.get()`.
   - [CanonicalObjectMapperPropertyTest.java](src/test/java/com/timetravel/replay/serialization/CanonicalObjectMapperPropertyTest.java) — jqwik property tests verifying map key insertion order does not affect canonical JSON and record round-trips (`String`, `BigDecimal`, microsecond-truncated `Instant`, `Map<String, String>`) are lossless and deterministic (1,000 tries each).
   - [StateImmutabilityAndSerializationTest.java](src/test/java/com/timetravel/replay/domain/state/StateImmutabilityAndSerializationTest.java) — 4 JUnit 5 unit tests and 2 jqwik property tests (1,000 tries each) verifying defensive copying, unmodifiability, invalid-input rejection, microsecond truncation, canonical JSON formatting/ordering, lossless round-trips, and map insertion-order invariance for `ItemState` and `EngineState`.
   - [EventImmutabilityAndSerializationTest.java](src/test/java/com/timetravel/replay/domain/events/EventImmutabilityAndSerializationTest.java) — 5 JUnit 5 unit tests and 4 jqwik property tests (1,000 tries each) verifying the sealed hierarchy, compact-constructor validation, defensive copying/unmodifiability, subtree hierarchy rules, microsecond truncation, canonical JSON formatting/ordering without default typing, and lossless deterministic round-trips for `ItemCreated`, `ItemUpdated`, and `ItemDeleted`.
   - [EventInverseTest.java](src/test/java/com/timetravel/replay/domain/events/EventInverseTest.java) — 5 JUnit 5 unit tests and 4 jqwik property tests (1,000 tries each) verifying `Event.inverse()` mappings, metadata preservation, microsecond truncation, self-reference rejection, multi-node `ItemDeleted` rejection (`UnsupportedOperationException`), `apply(apply(s, e), e.inverse()) == s`, `apply(apply(s, e.inverse()), e) == s`, involution, and canonical JSON compatibility without emitting an `inverse` property.
   - [EventTypeRegistryTest.java](src/test/java/com/timetravel/replay/domain/events/EventTypeRegistryTest.java) — 5 JUnit 5 unit tests and 4 jqwik property tests (1,000 tries each) verifying completeness across `Event.class.getPermittedSubclasses()`, bidirectional round-trips (for logical names, classes, and instances), rejection of null/blank/unknown/FQCN lookups, builder duplicate and invalid registration checks, unmodifiable views without `get*`/`is*` methods, and rejection of arbitrary unknown/FQCN strings.
+  - [EventUpcasterChainTest.java](src/test/java/com/timetravel/replay/domain/events/EventUpcasterChainTest.java) — 5 JUnit 5 unit tests and 4 jqwik property tests (1,000 tries each) verifying a hand-written v1 payload with renamed (`title` -> `name`, `price` -> `amount`) and removed (`legacyNotes`, `deprecatedMeta`) fields through a `v1 -> v2 -> v3` chain, default v1 pass-through, exact `BigDecimal` scale and ISO-8601 `Instant` preservation without default typing, non-mutation of caller `ObjectNode`, rejection of null/blank/unregistered types, future/non-positive/downgrade/skip/mismatched versions, duplicates, gaps, and null upcaster results, and idempotence across repeated runs.
   - [StateReducerTest.java](src/test/java/com/timetravel/replay/domain/reducer/StateReducerTest.java) — 8 JUnit 5 unit tests and 4 jqwik property tests (1,000 tries each) verifying null rejection, duplicate/missing/mismatched validation, orphan-parent rejection on incomplete subtree deletion, exhaustiveness across `Event.class.getPermittedSubclasses()`, determinism, input immutability, and create-then-delete subtree restoration.
 - [.gitignore](.gitignore) configured for Maven, compiled artifacts, IDE metadata, and OS files.
 
-Everything beyond WBS 2.5 (upcasters, state hashing, persistence DAOs, commands, single-writer engine, time-travel queries, and lease watcher) is **Planned** and not yet implemented.
+Everything beyond WBS 2.6 (state hashing, persistence DAOs, commands, single-writer engine, time-travel queries, and lease watcher) is **Planned** and not yet implemented.
 
 ## Project Structure
 
@@ -66,6 +69,8 @@ Everything beyond WBS 2.5 (upcasters, state hashing, persistence DAOs, commands,
     │   │   │   ├── events
     │   │   │   │   ├── Event.java
     │   │   │   │   ├── EventTypeRegistry.java
+    │   │   │   │   ├── EventUpcaster.java
+    │   │   │   │   ├── EventUpcasterChain.java
     │   │   │   │   ├── ItemCreated.java
     │   │   │   │   ├── ItemDeleted.java
     │   │   │   │   ├── ItemUpdated.java
@@ -99,7 +104,8 @@ Everything beyond WBS 2.5 (upcasters, state hashing, persistence DAOs, commands,
             │   ├── events
             │   │   ├── EventImmutabilityAndSerializationTest.java
             │   │   ├── EventInverseTest.java
-            │   │   └── EventTypeRegistryTest.java
+            │   │   ├── EventTypeRegistryTest.java
+            │   │   └── EventUpcasterChainTest.java
             │   ├── reducer
             │   │   └── StateReducerTest.java
             │   └── state
@@ -113,7 +119,7 @@ Everything beyond WBS 2.5 (upcasters, state hashing, persistence DAOs, commands,
 | Package (`com.timetravel.replay.*`) | Status | Responsibility |
 | --- | --- | --- |
 | `domain.state` | Implemented (2.1) | Immutable domain state records (`ItemState`, `EngineState`). |
-| `domain.events` | Implemented (2.2, 2.4, 2.5) | Sealed `Event` records (`ItemCreated`, `ItemUpdated`, `ItemDeleted`), deterministic `inverse()` mappings, and bidirectional logical `EventTypeRegistry`; schema upcasters planned next. |
+| `domain.events` | Implemented (2.2, 2.4, 2.5, 2.6) | Sealed `Event` records (`ItemCreated`, `ItemUpdated`, `ItemDeleted`), deterministic `inverse()` mappings, bidirectional logical `EventTypeRegistry`, and `EventUpcaster`/`EventUpcasterChain` schema upcasters. |
 | `domain.reducer` | Implemented (2.3) | Single pure `StateReducer.apply(EngineState, Event)` function shared by live execution, replay, and time travel. |
 | `command` | Placeholder (Planned: 4.0) | Command contracts, concrete commands, and validation/conflict error types. |
 | `engine` | Placeholder (Planned: 5.0–6.0) | Single-writer `CommandManager`, transaction boundary, undo/redo stacks, and rehydration. |
@@ -167,22 +173,24 @@ Requires a running Docker daemon for `FoundationSmokeTest` (Testcontainers `mysq
 mvn test
 ```
 
-Latest offline test result (47/47 passing, excluding `FoundationSmokeTest` which requires Docker):
+Latest offline test result (56/56 passing, excluding `FoundationSmokeTest` which requires Docker):
 
 ```text
 Tests run: 5, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.events.EventImmutabilityAndSerializationTest (JUnit)
 Tests run: 5, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.events.EventInverseTest (JUnit)
 Tests run: 5, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.events.EventTypeRegistryTest (JUnit)
+Tests run: 5, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.events.EventUpcasterChainTest (JUnit)
 Tests run: 8, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.reducer.StateReducerTest (JUnit)
 Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.state.StateImmutabilityAndSerializationTest (JUnit)
 Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.events.EventImmutabilityAndSerializationTest (jqwik, 1,000 tries each)
 Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.events.EventInverseTest (jqwik, 1,000 tries each)
 Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.events.EventTypeRegistryTest (jqwik, 1,000 tries each)
+Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.events.EventUpcasterChainTest (jqwik, 1,000 tries each)
 Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.reducer.StateReducerTest (jqwik, 1,000 tries each)
 Tests run: 2, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.domain.state.StateImmutabilityAndSerializationTest (jqwik, 1,000 tries each)
 Tests run: 2, Failures: 0, Errors: 0, Skipped: 0 -- com.timetravel.replay.serialization.CanonicalObjectMapperPropertyTest (jqwik, 1,000 tries each)
 
-Tests run: 47, Failures: 0, Errors: 0, Skipped: 0
+Tests run: 56, Failures: 0, Errors: 0, Skipped: 0
 BUILD SUCCESS
 ```
 
@@ -206,7 +214,7 @@ All upcoming modules are designed to preserve six core invariants:
 | Module | Status | Scope |
 | --- | --- | --- |
 | **1.0 Foundation & environment** | **Complete (1.1–1.5 done)** | Maven + Java 21 package layout (**1.1**), HikariCP pooling & lease separation (**1.2**), Flyway migrations `V1`–`V3` (**1.3**), canonical Jackson `ObjectMapper` (**1.4**), JUnit 5 + Testcontainers (MySQL 8) + jqwik harness (**1.5**). |
-| **2.0 Domain model** | In progress (2.1–2.5 done) | Immutable state records (**2.1 done**), sealed `Event` records (`ItemCreated`, `ItemUpdated`, `ItemDeleted`) (**2.2 done**), pure reducer (**2.3 done**), `inverse()` (**2.4 done**), logical type registry (**2.5 done**), upcaster chain, SHA-256 state hash. |
+| **2.0 Domain model** | In progress (2.1–2.6 done) | Immutable state records (**2.1 done**), sealed `Event` records (`ItemCreated`, `ItemUpdated`, `ItemDeleted`) (**2.2 done**), pure reducer (**2.3 done**), `inverse()` (**2.4 done**), logical type registry (**2.5 done**), upcaster chain (**2.6 done**), SHA-256 state hash. |
 | **3.0 Persistence layer** | Planned | Append-only `audit_log` (`LONGTEXT` payloads, idempotency key, `DO`/`UNDO`/`REDO`), gzipped `snapshots` with hashes, optional projections, split DB privileges, `AuditLogDao`, `SnapshotStore`, `ProjectionDao`. |
 | **4.0 Command layer** | Planned | `Command.prepare(TxContext)` under `SELECT ... FOR UPDATE`, deterministic freezing (UUIDv7, microsecond-truncated UTC timestamps), concrete commands, error types, `command_id` idempotency. |
 | **5.0 Execution engine** | Planned | Single-writer `CommandManager`, commit-first write path, dirty-state gate on unknown commit outcomes, compensating undo/redo, bounded `ArrayDeque` stacks, snapshot trigger policy. |
