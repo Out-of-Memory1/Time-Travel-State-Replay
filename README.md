@@ -2,9 +2,9 @@
 
 An event-sourced Java 21 backend core backed by MySQL 8, designed so an append-only audit log is the single source of truth for live state, undo/redo history, snapshots, and historical "as-of" queries.
 
-## Current Status (WBS 1.1–1.5, 2.1–2.7 — Complete)
+## Current Status (WBS 1.1–1.5, 2.1–2.7, 3.1 — In Progress)
 
-**WBS 1.1 (project structure)**, **WBS 1.2 (connection pooling & lease separation)**, **WBS 1.3 (Flyway SQL migrations V1–V3)**, **WBS 1.4 (shared canonical Jackson `ObjectMapper`)**, **WBS 1.5 (MySQL 8 Testcontainers smoke test & jqwik property verification)**, **WBS 2.1 (immutable domain state records)**, **WBS 2.2 (sealed domain event records)**, **WBS 2.3 (pure state reducer)**, **WBS 2.4 (inverse events)**, **WBS 2.5 (logical event type registry)**, **WBS 2.6 (upcaster chain)**, and **WBS 2.7 (canonical SHA-256 state hashing)** are implemented and verified (Modules 1.0 and 2.0 complete):
+**WBS 1.1 (project structure)**, **WBS 1.2 (connection pooling & lease separation)**, **WBS 1.3 (Flyway SQL migrations V1–V3)**, **WBS 1.4 (shared canonical Jackson `ObjectMapper`)**, **WBS 1.5 (MySQL 8 Testcontainers smoke test & jqwik property verification)**, **WBS 2.1 (immutable domain state records)**, **WBS 2.2 (sealed domain event records)**, **WBS 2.3 (pure state reducer)**, **WBS 2.4 (inverse events)**, **WBS 2.5 (logical event type registry)**, **WBS 2.6 (upcaster chain)**, **WBS 2.7 (canonical SHA-256 state hashing)**, and **WBS 3.1 (`audit_log` DDL)** are implemented (Modules 1.0 and 2.0 complete; Module 3.0 started with WBS 3.1 verified against the specification and awaiting live MySQL 8 / Testcontainers re-verification once Docker Desktop is started later in Phase 3):
 
 - Maven project configuration ([pom.xml](pom.xml)) targeting Java 21 (`maven.compiler.release = 21`, UTF-8, `maven-compiler-plugin` `3.13.0`, `maven-surefire-plugin` `3.5.2`), with runtime dependencies **HikariCP `5.1.0`**, **MySQL Connector/J `8.4.0`**, **Flyway `10.20.1`** (`flyway-core` and `flyway-mysql`), and **Jackson `2.15.2`** (`jackson-databind` and `jackson-datatype-jsr310`), plus test-scoped dependencies **JUnit 5 `5.11.4`** (`junit-jupiter`), **Testcontainers `1.21.4`** (`mysql` and `junit-jupiter`), and **jqwik `1.9.2`**.
 - Base package `com.timetravel.replay` with a minimal [App.java](src/main/java/com/timetravel/replay/App.java) entrypoint.
@@ -14,7 +14,7 @@ An event-sourced Java 21 backend core backed by MySQL 8, designed so an append-o
   - **`openLeaseConnection()`** — opens a dedicated, non-pooled JDBC `Connection` via `DriverManager.getConnection(...)` (with `connectionTimeZone=UTC` and `preserveInstants=true`) strictly for the MySQL `GET_LOCK` writer lease so closing it terminates the session and it is never returned to or recycled by the pool.
 - [DatabaseMigration.java](src/main/java/com/timetravel/replay/config/DatabaseMigration.java) providing **`configure(DataSource)`** and **`migrate(DataSource)`** helpers that configure and run Flyway against the application `DataSource`, targeting `classpath:db/migration`.
 - Flyway SQL migrations under `src/main/resources/db/migration/` as the single DDL source of truth (verified against live MySQL 8.0 via Testcontainers in WBS 1.5):
-  - [V1__audit_log.sql](src/main/resources/db/migration/V1__audit_log.sql) — append-only `audit_log` table with monotonic `BIGINT UNSIGNED AUTO_INCREMENT` `log_id`, `BINARY(16)` IDs (`command_id` `UNIQUE`, `target_id`), `ENUM('DO','UNDO','REDO')` `entry_kind`, nullable `ref_log_id`, `LONGTEXT` `payload`, `DATETIME(6)` `created_at`, optional SHA-256 hash-chain columns (`prev_hash`, `row_hash`), and secondary indexes (`idx_target_history`, `idx_created_at`).
+  - [V1__audit_log.sql](src/main/resources/db/migration/V1__audit_log.sql) (**WBS 3.1**) — append-only InnoDB `audit_log` table (`DEFAULT CHARSET=utf8mb4`) with clustered primary key `log_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY` (no redundant separate index on `log_id`), `command_id BINARY(16) NOT NULL UNIQUE`, `entry_kind ENUM('DO','UNDO','REDO') NOT NULL`, nullable `ref_log_id BIGINT UNSIGNED`, `event_type VARCHAR(64) NOT NULL`, `payload_version SMALLINT NOT NULL`, `target_id BINARY(16) NOT NULL`, `actor_id VARCHAR(64) NOT NULL`, `payload LONGTEXT NOT NULL` (not `JSON`, preventing MySQL JSON normalization from breaking hashes), `created_at DATETIME(6) NOT NULL`, optional SHA-256 hash-chain columns (`prev_hash`, `row_hash` as `BINARY(32) NULL`), and secondary indexes `idx_target_history (target_id, log_id)` and `idx_created_at (created_at)`. Live MySQL 8 / Testcontainers verification for WBS 3.1 will run once Docker Desktop is started later in Phase 3.
   - [V2__snapshots.sql](src/main/resources/db/migration/V2__snapshots.sql) — `snapshots` table with nullable `UNIQUE` `last_log_id` (no foreign key to `audit_log`), `format_version`, `LONGTEXT` `state_payload`, SHA-256 `BINARY(32)` `state_hash`, `TEXT` `undo_stack`/`redo_stack`, and `DATETIME(6)` `created_at`.
   - [V3__projection.sql](src/main/resources/db/migration/V3__projection.sql) — materialized `items` read projection table with app-generated `BINARY(16)` `id`, `name`, `LONGTEXT` `payload`, `BIGINT UNSIGNED` `version`, and `DATETIME(6)` `updated_at` (no `AUTO_INCREMENT`, no `DEFAULT CURRENT_TIMESTAMP`, and no triggers).
 - [CanonicalObjectMapper.java](src/main/java/com/timetravel/replay/serialization/CanonicalObjectMapper.java) providing **`CanonicalObjectMapper.get()`** — the single shared canonical Jackson `ObjectMapper` (verified by both round-trip and jqwik property tests in WBS 1.5), configured with:
@@ -49,7 +49,7 @@ An event-sourced Java 21 backend core backed by MySQL 8, designed so an append-o
   - [StateReducerTest.java](src/test/java/com/timetravel/replay/domain/reducer/StateReducerTest.java) — 8 JUnit 5 unit tests and 4 jqwik property tests (1,000 tries each) verifying null rejection, duplicate/missing/mismatched validation, orphan-parent rejection on incomplete subtree deletion, exhaustiveness across `Event.class.getPermittedSubclasses()`, determinism, input immutability, and create-then-delete subtree restoration.
 - [.gitignore](.gitignore) configured for Maven, compiled artifacts, IDE metadata, and OS files.
 
-Everything beyond WBS 2.7 / Module 2.0 (persistence DAOs, commands, single-writer engine, time-travel queries, and lease watcher) is **Planned** and not yet implemented.
+Everything beyond WBS 3.1 (Module 3.0 remaining migrations/privileges/DAOs, commands, single-writer engine, time-travel queries, and lease watcher) is **Planned** and not yet implemented.
 
 ## Project Structure
 
@@ -127,7 +127,7 @@ Everything beyond WBS 2.7 / Module 2.0 (persistence DAOs, commands, single-write
 | `domain.reducer` | Implemented (2.3) | Single pure `StateReducer.apply(EngineState, Event)` function shared by live execution, replay, and time travel. |
 | `command` | Placeholder (Planned: 4.0) | Command contracts, concrete commands, and validation/conflict error types. |
 | `engine` | Placeholder (Planned: 5.0–6.0) | Single-writer `CommandManager`, transaction boundary, undo/redo stacks, and rehydration. |
-| `persistence.audit` | Placeholder (Planned: 3.0) | Append-only `audit_log` access and cursor-based streaming reads. |
+| `persistence.audit` | DDL implemented (3.1); DAO planned | `audit_log` schema defined in `V1__audit_log.sql`; append-only `AuditLogDao` and cursor-based streaming reads planned for later in Module 3.0. |
 | `persistence.snapshot` | Placeholder (Planned: 3.0) | Gzip-compressed snapshot persistence and SHA-256 hash verification. |
 | `persistence.projection` | Placeholder (Planned: 3.0) | Optional read-model projection tables with optimistic concurrency checks. |
 | `serialization` | Implemented (1.4, 2.7) | Shared canonical Jackson `ObjectMapper` configuration (`CanonicalObjectMapper`) and deterministic SHA-256 state hashing (`StateHasher`). |
@@ -202,7 +202,7 @@ BUILD SUCCESS
 
 *(Note: During initial WBS 2.3 verification, jqwik's `creatingThenDeletingSubtreeRestoresPriorState` generated a pre-existing item whose `parentId` matched an ID inside the newly created subtree, which `StateReducer` properly rejected as an orphan hazard. The test precondition was tightened to exclude that case before the passing 29/29 run.)*
 
-`FoundationSmokeTest` (3/3 in WBS 1.5) should be re-run locally with Docker Desktop running via `mvn test`.
+`FoundationSmokeTest` (3/3 in WBS 1.5) and live MySQL 8 / Testcontainers verification for `V1__audit_log.sql` (WBS 3.1) will run locally once Docker Desktop is started later in Phase 3 via `mvn test`.
 
 ## Planned Architecture & Invariants
 
@@ -221,7 +221,7 @@ All upcoming modules are designed to preserve six core invariants:
 | --- | --- | --- |
 | **1.0 Foundation & environment** | **Complete (1.1–1.5 done)** | Maven + Java 21 package layout (**1.1**), HikariCP pooling & lease separation (**1.2**), Flyway migrations `V1`–`V3` (**1.3**), canonical Jackson `ObjectMapper` (**1.4**), JUnit 5 + Testcontainers (MySQL 8) + jqwik harness (**1.5**). |
 | **2.0 Domain model** | **Complete (2.1–2.7 done)** | Immutable state records (**2.1**), sealed `Event` records (`ItemCreated`, `ItemUpdated`, `ItemDeleted`) (**2.2**), pure reducer (**2.3**), `inverse()` (**2.4**), logical type registry (**2.5**), upcaster chain (**2.6**), SHA-256 state hash (**2.7**). |
-| **3.0 Persistence layer** | Planned | Append-only `audit_log` (`LONGTEXT` payloads, idempotency key, `DO`/`UNDO`/`REDO`), gzipped `snapshots` with hashes, optional projections, split DB privileges, `AuditLogDao`, `SnapshotStore`, `ProjectionDao`. |
+| **3.0 Persistence layer** | **In Progress (3.1 done; live MySQL verification pending Docker)** | Append-only `audit_log` DDL (`V1__audit_log.sql`: `LONGTEXT` payloads, idempotency key, `DO`/`UNDO`/`REDO`, `idx_target_history`, `idx_created_at`) (**3.1**); remaining: gzipped `snapshots` with hashes, optional projections, split DB privileges, `AuditLogDao`, `SnapshotStore`, `ProjectionDao`. |
 | **4.0 Command layer** | Planned | `Command.prepare(TxContext)` under `SELECT ... FOR UPDATE`, deterministic freezing (UUIDv7, microsecond-truncated UTC timestamps), concrete commands, error types, `command_id` idempotency. |
 | **5.0 Execution engine** | Planned | Single-writer `CommandManager`, commit-first write path, dirty-state gate on unknown commit outcomes, compensating undo/redo, bounded `ArrayDeque` stacks, snapshot trigger policy. |
 | **6.0 Rehydration & time travel** | Planned | Startup boot from snapshot + log tail, readiness gate, projection reconciliation, read-only `stateAt(logId)` / `stateAt(Instant)` and `historyOf(targetId)`, jqwik parity property suite. |
