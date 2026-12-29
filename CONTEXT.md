@@ -5,9 +5,9 @@
 - **WBS 4.1 — `TxContext` & `Command` contracts:** Offline verified (`118` run, `106` passed, `12` Docker-gated skipped).
 - **WBS 4.2 — `UuidV7Generator` & `CommandFreezer`:** Offline verified (`129` run, `117` passed, `12` Docker-gated skipped).
 - **WBS 4.3 — Concrete Commands (`CreateItemCommand`, `UpdateItemCommand`, `DeleteItemCommand`):** Offline verified (`139` run, `127` passed, `12` Docker-gated skipped).
+- **WBS 4.4 — Command Error Types (`ValidationException`, `ConflictException`, `UndoNotPossibleException`):** Offline verified (`144` run, `132` passed, `12` Docker-gated skipped, `BUILD SUCCESS`). Standalone; not yet wired into concrete commands (they still throw `IllegalArgumentException`/`IllegalStateException`, which the new types extend).
 
 ## Active / Next Slices
-- **WBS 4.4 — Command Error Types (`ValidationException`, `ConflictException`, `UndoNotPossibleException`):** Next (`Claude Sonnet 5.5 Medium`).
 - **WBS 4.5 — Idempotency Wiring to `AuditLogDao`:** Planned (`Claude Opus 5.5 Medium`).
 - **Module 5.0 — Core Engine (single-writer loop, `ArrayDeque` undo/redo, leases):** Planned (`Orchestrator (Gemini Neon High)`).
 - **Module 6.0 — Snapshot-Bounded `O(N)` Replay & Drift Checks:** Planned (`Orchestrator (Gemini Neon High)`).
