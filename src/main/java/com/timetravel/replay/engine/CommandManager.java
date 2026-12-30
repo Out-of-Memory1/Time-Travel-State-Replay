@@ -42,7 +42,9 @@ import java.util.stream.Stream;
  * without touching the database, and requires explicit {@link #rehydrate()} (or
  * {@link #rehydrate(RehydrationSource)}) before resuming.
  *
- * <p>Bounded stacks, undo-scope ADR, and snapshot triggers (5.6–5.8) are not implemented here.
+ * <p>Pass a {@link BoundedUndoRedoStacks} (WBS 5.6) as the {@link StackHook}: it is peeked and
+ * mutated only on the writer thread, with mutation strictly after commit. The undo-scope ADR and
+ * snapshot triggers (5.7–5.8) are not implemented here.
  *
  * <p>No {@code get*} or {@code is*} helper methods are declared.
  */
