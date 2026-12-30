@@ -1,5 +1,12 @@
 package com.timetravel.replay.engine;
 
+import com.timetravel.replay.command.Command;
+import com.timetravel.replay.command.IdempotencyResult;
+import com.timetravel.replay.domain.reducer.StateReducer;
+import com.timetravel.replay.domain.state.EngineState;
+import com.timetravel.replay.persistence.audit.EntryKind;
+
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
@@ -13,28 +20,127 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * WBS 5.1 skeleton of the single-writer engine.
+ * Single-writer execution engine (WBS 5.1–5.2).
  *
  * <p>All work is submitted to one dedicated writer thread obtained from
  * {@link Executors#newSingleThreadExecutor()}, so tasks run strictly in submission order and never
  * concurrently; no {@code synchronized} is needed. Every operation returns a
- * {@link CompletableFuture}. The transactional write path, undo/redo and leases (5.2-5.8) are not
- * implemented here; they will be built on {@link #submit(Callable)}.
+ * {@link CompletableFuture}.
+ *
+ * <p>When configured with a {@link TransactionalWritePath}, {@link #execute(Command)} runs the
+ * transactional write path on the writer thread and updates in-memory {@link EngineState},
+ * {@code lastCommittedLogId}, {@link StackHook}, and {@link SnapshotPolicy} strictly
+ * <strong>after</strong> {@code conn.commit()} succeeds. Unknown-commit dirty-state handling,
+ * undo/redo operations, bounded stacks, and snapshot triggers (5.3–5.8) are not implemented here.
+ *
+ * <p>No {@code get*} or {@code is*} helper methods are declared.
  */
 public final class CommandManager implements AutoCloseable {
 
     private static final Duration DEFAULT_CLOSE_TIMEOUT = Duration.ofSeconds(30);
 
+    private record CommittedPosition(EngineState state, long lastLogId) {
+    }
+
     private final ExecutorService writer;
     private final AtomicReference<Thread> writerThread = new AtomicReference<>();
     private final AtomicBoolean shutdownRequested = new AtomicBoolean(false);
+    private final TransactionalWritePath writePath;
+    private final StackHook stackHook;
+    private final SnapshotPolicy snapshotPolicy;
+    private volatile CommittedPosition position;
 
+    /**
+     * Creates a WBS 5.1 skeleton {@link CommandManager} with no configured
+     * {@link TransactionalWritePath}.
+     */
     public CommandManager() {
+        this(null, EngineState.empty(), StackHook.NO_OP, SnapshotPolicy.NO_OP, false);
+    }
+
+    /**
+     * Creates a {@link CommandManager} wired to {@code writePath} starting from
+     * {@link EngineState#empty()} with no-op post-commit hooks.
+     *
+     * @throws NullPointerException if {@code writePath} is {@code null}
+     */
+    public CommandManager(TransactionalWritePath writePath) {
+        this(writePath, EngineState.empty(), StackHook.NO_OP, SnapshotPolicy.NO_OP);
+    }
+
+    /**
+     * Creates a {@link CommandManager} wired to {@code writePath}, starting state,
+     * and post-commit hooks.
+     *
+     * @throws NullPointerException if any argument is {@code null}
+     */
+    public CommandManager(
+            TransactionalWritePath writePath,
+            EngineState initialState,
+            StackHook stackHook,
+            SnapshotPolicy snapshotPolicy
+    ) {
+        this(writePath, initialState, stackHook, snapshotPolicy, true);
+    }
+
+    private CommandManager(
+            TransactionalWritePath writePath,
+            EngineState initialState,
+            StackHook stackHook,
+            SnapshotPolicy snapshotPolicy,
+            boolean requireWritePath
+    ) {
+        if (requireWritePath) {
+            Objects.requireNonNull(writePath, "writePath must not be null");
+        }
+        Objects.requireNonNull(initialState, "initialState must not be null");
+        Objects.requireNonNull(stackHook, "stackHook must not be null");
+        Objects.requireNonNull(snapshotPolicy, "snapshotPolicy must not be null");
+
+        this.writePath = writePath;
+        this.stackHook = stackHook;
+        this.snapshotPolicy = snapshotPolicy;
+        this.position = new CommittedPosition(initialState, 0L);
         this.writer = Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "command-manager-writer");
             thread.setDaemon(true);
             writerThread.set(thread);
             return thread;
+        });
+    }
+
+    /**
+     * Submits {@code command} to execute through the transactional write path on the single
+     * writer thread. In-memory state, last committed {@code log_id}, {@link StackHook}, and
+     * {@link SnapshotPolicy} are updated strictly after {@code conn.commit()} succeeds.
+     *
+     * @throws NullPointerException  if {@code command} is {@code null}
+     * @throws IllegalStateException if no {@link TransactionalWritePath} was configured
+     */
+    public CompletableFuture<IdempotencyResult> execute(Command command) {
+        Objects.requireNonNull(command, "command must not be null");
+        if (writePath == null) {
+            throw new IllegalStateException("CommandManager has no TransactionalWritePath configured");
+        }
+        return submit(() -> executeOnWriter(command));
+    }
+
+    /** Returns the latest committed in-memory {@link EngineState}. */
+    public EngineState state() {
+        return position.state();
+    }
+
+    /** Returns the latest committed {@code audit_log.log_id}, or {@code 0} before any commit. */
+    public long lastCommittedLogId() {
+        return position.lastLogId();
+    }
+
+    private IdempotencyResult executeOnWriter(Command command) throws SQLException {
+        return writePath.execute(position.state(), command, appended -> {
+            EngineState nextState = StateReducer.apply(position.state(), appended.event());
+            position = new CommittedPosition(nextState, appended.logId());
+            stackHook.onCommitted(EntryKind.DO, appended.logId());
+            snapshotPolicy.afterCommit(appended.logId());
         });
     }
 
