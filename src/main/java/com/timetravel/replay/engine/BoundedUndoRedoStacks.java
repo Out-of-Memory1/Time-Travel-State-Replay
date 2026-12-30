@@ -149,6 +149,16 @@ public final class BoundedUndoRedoStacks implements StackHook {
         return new ArrayList<>(redo);
     }
 
+    @Override
+    public List<Long> capturedUndoStack() {
+        return undoSnapshot();
+    }
+
+    @Override
+    public List<Long> capturedRedoStack() {
+        return redoSnapshot();
+    }
+
     private void pushBounded(Deque<Long> stack, long logId) {
         stack.addFirst(logId);
         trim(stack);

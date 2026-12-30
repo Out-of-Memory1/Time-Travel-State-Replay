@@ -55,4 +55,14 @@ public interface StackHook {
     default OptionalLong peekRedo() {
         return OptionalLong.empty();
     }
+
+    /** Defensive copy of undo {@code log_id}s, top first, for snapshot capture (WBS 5.8). */
+    default java.util.List<Long> capturedUndoStack() {
+        return java.util.List.of();
+    }
+
+    /** Defensive copy of redo {@code log_id}s, top first, for snapshot capture (WBS 5.8). */
+    default java.util.List<Long> capturedRedoStack() {
+        return java.util.List.of();
+    }
 }

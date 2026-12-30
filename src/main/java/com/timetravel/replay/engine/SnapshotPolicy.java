@@ -24,4 +24,13 @@ public interface SnapshotPolicy {
      * @param logId positive committed {@code audit_log.log_id}
      */
     void afterCommit(long logId);
+
+    /**
+     * Richer post-commit callback (WBS 5.8) carrying payload size, post-commit state, and stacks.
+     * {@link CommandManager} invokes this overload; the default delegates to
+     * {@link #afterCommit(long)} so existing lambda policies keep working.
+     */
+    default void afterCommit(CommittedEntry entry) {
+        afterCommit(entry.logId());
+    }
 }

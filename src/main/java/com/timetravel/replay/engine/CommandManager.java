@@ -7,6 +7,10 @@ import com.timetravel.replay.domain.state.EngineState;
 import com.timetravel.replay.persistence.audit.AuditLogEntry;
 import com.timetravel.replay.persistence.audit.EntryKind;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.timetravel.replay.serialization.CanonicalObjectMapper;
+
+import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.List;
@@ -25,7 +29,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 /**
- * Single-writer execution engine (WBS 5.1–5.5).
+ * Single-writer execution engine (WBS 5.1â€“5.5).
  *
  * <p>All work is submitted to one dedicated writer thread obtained from
  * {@link Executors#newSingleThreadExecutor()}, so tasks run strictly in submission order and never
@@ -43,8 +47,9 @@ import java.util.stream.Stream;
  * {@link #rehydrate(RehydrationSource)}) before resuming.
  *
  * <p>Pass a {@link BoundedUndoRedoStacks} (WBS 5.6) as the {@link StackHook}: it is peeked and
- * mutated only on the writer thread, with mutation strictly after commit. The undo-scope ADR and
- * snapshot triggers (5.7–5.8) are not implemented here.
+ * mutated only on the writer thread, with mutation strictly after commit. Snapshot triggers (5.8) plug in via
+ * {@link ThresholdSnapshotPolicy}, invoked after state/stacks are updated; the policy contains
+ * trigger failures so they never dirty the engine.
  *
  * <p>No {@code get*} or {@code is*} helper methods are declared.
  */
@@ -274,7 +279,15 @@ public final class CommandManager implements AutoCloseable {
             EngineState nextState = StateReducer.apply(position.state(), appended.event());
             position = new CommittedPosition(nextState, appended.logId());
             stackHook.onCommitted(kind, appended.logId());
-            snapshotPolicy.afterCommit(appended.logId());
+            if (snapshotPolicy != SnapshotPolicy.NO_OP) {
+                snapshotPolicy.afterCommit(new CommittedEntry(
+                        appended.logId(),
+                        payloadBytes(appended.event()),
+                        nextState,
+                        stackHook.capturedUndoStack(),
+                        stackHook.capturedRedoStack()
+                ));
+            }
         } catch (Throwable postCommitError) {
             markDirtyOnWriter(
                     "Post-commit in-memory update failed after committing log_id=" + appended.logId(),
@@ -283,6 +296,14 @@ public final class CommandManager implements AutoCloseable {
                     postCommitError
             );
             throw postCommitError;
+        }
+    }
+
+    private static long payloadBytes(com.timetravel.replay.domain.events.Event event) {
+        try {
+            return CanonicalObjectMapper.get().writeValueAsString(event).getBytes(StandardCharsets.UTF_8).length;
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Cannot size committed event payload", e);
         }
     }
 

@@ -795,19 +795,19 @@ class TransactionalWritePathTest {
      * Pure-Java transactional JDBC fake simulating MySQL 8 {@code audit_log} and {@code items}
      * with real commit/rollback snapshots, timeline recording, and failure injection.
      */
-    private static final class FakeTransactionalDb {
+    static final class FakeTransactionalDb {
         private final TreeMap<Long, AuditRow> committedAudit = new TreeMap<>();
         private final Map<ByteBuffer, Long> committedByCommandId = new HashMap<>();
         private final TreeMap<ByteBuffer, ItemRow> committedItems =
                 new TreeMap<>((a, b) -> Arrays.compareUnsigned(a.array(), b.array()));
-        private final List<String> timeline = Collections.synchronizedList(new ArrayList<>());
+        final List<String> timeline = Collections.synchronizedList(new ArrayList<>());
         private final List<Boolean> autoCommitChanges = Collections.synchronizedList(new ArrayList<>());
 
         private long nextAuditId = 1L;
         private boolean initialAutoCommit = true;
         private int openConnections;
         private boolean hideNextCommandIdRowLookup;
-        private SQLException failNextCommit;
+        SQLException failNextCommit;
         private SQLException failNextAuditInsert;
         private SQLException failNextRollback;
 
