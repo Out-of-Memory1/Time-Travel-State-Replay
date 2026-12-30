@@ -226,12 +226,18 @@ class TransactionalWritePathTest {
             db.failNextCommit = commitFailure;
             db.timeline.clear();
 
-            ExecutionException ex = assertThrows(ExecutionException.class, () -> manager.execute(new CreateItemCommand(
+            CreateItemCommand failedCmd = new CreateItemCommand(
                     ids.nextUuid(), "alice", ids.nextUuid(), item2, null, "MustRollback",
                     new BigDecimal("99.99"), List.of(), Map.of(), T0
-            )).get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            );
+            ExecutionException ex = assertThrows(ExecutionException.class, () -> manager.execute(failedCmd)
+                    .get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
 
-            assertSame(commitFailure, ex.getCause());
+            UnknownCommitOutcomeException unknown = assertInstanceOf(UnknownCommitOutcomeException.class, ex.getCause());
+            assertSame(commitFailure, unknown.getCause());
+            assertEquals(failedCmd.commandId(), unknown.commandId());
+            assertEquals(baselineLogId + 1, unknown.attemptedLogId());
+            assertTrue(manager.dirty());
             assertTrue(db.timeline.contains("audit.insert"));
             assertTrue(db.timeline.contains("items.insert"));
             assertTrue(db.timeline.contains("commit.fail"));
@@ -244,11 +250,24 @@ class TransactionalWritePathTest {
             assertEquals(baselineItems, db.committedItems.size());
             assertFalse(db.committedItems.containsKey(keyOf(item2)));
 
-            // Engine remains usable for subsequent commands.
-            IdempotencyResult next = manager.execute(new CreateItemCommand(
+            // Subsequent writes are rejected while dirty without touching the database.
+            CreateItemCommand recoveryCmd = new CreateItemCommand(
                     ids.nextUuid(), "alice", ids.nextUuid(), item3, null, "Recovered",
                     new BigDecimal("5.00"), List.of(), Map.of(), T0
-            )).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            );
+            db.timeline.clear();
+            ExecutionException dirtyEx = assertThrows(ExecutionException.class, () -> manager.execute(recoveryCmd)
+                    .get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            assertInstanceOf(EngineDirtyException.class, dirtyEx.getCause());
+            assertTrue(db.timeline.isEmpty());
+
+            // Explicit rehydration clears dirty state and restores ability to resume writes.
+            RehydratedState rehydrated = manager.rehydrate().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            assertFalse(manager.dirty());
+            assertEquals(baselineState, rehydrated.state());
+            assertEquals(baselineLogId, rehydrated.lastCommittedLogId());
+
+            IdempotencyResult next = manager.execute(recoveryCmd).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
             assertInstanceOf(IdempotencyResult.Appended.class, next);
             assertEquals(2, manager.state().size());
             assertEquals(2, stackEvents.size());
@@ -538,21 +557,38 @@ class TransactionalWritePathTest {
         assertEquals(List.of(), dbManual.autoCommitChanges);
         assertEquals(0, dbManual.openConnections);
 
-        // Rollback SQLException is attached as suppressed on primary error.
+        // Rollback SQLException is attached as suppressed on a pre-commit primary error.
+        SQLException preCommitPrimary = new SQLException("audit insert broke");
+        SQLException preCommitRollbackErr = new SQLException("rollback broke on pre-commit");
+        dbManual.failNextAuditInsert = preCommitPrimary;
+        dbManual.failNextRollback = preCommitRollbackErr;
+        SQLException thrownPreCommit = assertThrows(SQLException.class, () -> pathManual.execute(
+                EngineState.empty(),
+                new CreateItemCommand(
+                        ids.nextUuid(), "alice", ids.nextUuid(), ids.nextUuid(), null, "PreCommitDoubleFail",
+                        new BigDecimal("3.00"), List.of(), Map.of(), T0
+                )
+        ));
+        assertSame(preCommitPrimary, thrownPreCommit);
+        assertEquals(1, thrownPreCommit.getSuppressed().length);
+        assertSame(preCommitRollbackErr, thrownPreCommit.getSuppressed()[0]);
+        assertEquals(0, dbManual.openConnections);
+
+        // On commit failure + rollback failure, throws UnknownCommitOutcomeException wrapping primary with rollback suppressed.
         SQLException primary = new SQLException("commit broke");
         SQLException rollbackErr = new SQLException("rollback broke");
         dbManual.failNextCommit = primary;
         dbManual.failNextRollback = rollbackErr;
-        SQLException thrown = assertThrows(SQLException.class, () -> pathManual.execute(
+        UnknownCommitOutcomeException thrown = assertThrows(UnknownCommitOutcomeException.class, () -> pathManual.execute(
                 EngineState.empty(),
                 new CreateItemCommand(
                         ids.nextUuid(), "alice", ids.nextUuid(), ids.nextUuid(), null, "DoubleFail",
                         new BigDecimal("3.00"), List.of(), Map.of(), T0
                 )
         ));
-        assertSame(primary, thrown);
-        assertEquals(1, thrown.getSuppressed().length);
-        assertSame(rollbackErr, thrown.getSuppressed()[0]);
+        assertSame(primary, thrown.getCause());
+        assertEquals(1, primary.getSuppressed().length);
+        assertSame(rollbackErr, primary.getSuppressed()[0]);
         assertEquals(0, dbManual.openConnections);
 
         // Skeleton CommandManager without TransactionalWritePath rejects execute().
@@ -617,6 +653,8 @@ class TransactionalWritePathTest {
         )) {
             for (int op : ops) {
                 int action = Math.floorMod(op, 6);
+                boolean injectedAuditFail = false;
+                boolean injectedCommitFail = false;
                 Command command;
                 if (action == 0 || (action == 1 && liveItems.isEmpty())) {
                     UUID itemId = ids.nextUuid();
@@ -644,6 +682,7 @@ class TransactionalWritePathTest {
                     command = submitted.get(Math.floorMod(op, submitted.size()));
                 } else if (action == 4) {
                     // Audit INSERT failure.
+                    injectedAuditFail = true;
                     db.failNextAuditInsert = new SQLException("injected audit failure");
                     command = new CreateItemCommand(
                             ids.nextUuid(), "alice", ids.nextUuid(), ids.nextUuid(), null, "FailAudit",
@@ -651,6 +690,7 @@ class TransactionalWritePathTest {
                     );
                 } else {
                     // Commit failure after audit append.
+                    injectedCommitFail = true;
                     db.failNextCommit = new SQLException("injected commit failure");
                     command = new CreateItemCommand(
                             ids.nextUuid(), "alice", ids.nextUuid(), ids.nextUuid(), null, "FailCommit",
@@ -663,8 +703,21 @@ class TransactionalWritePathTest {
                     if (result instanceof IdempotencyResult.Appended) {
                         submitted.add(command);
                     }
+                    assertFalse(manager.dirty());
                 } catch (ExecutionException expected) {
-                    assertInstanceOf(SQLException.class, expected.getCause());
+                    if (injectedAuditFail) {
+                        assertInstanceOf(SQLException.class, expected.getCause());
+                        assertFalse(manager.dirty());
+                    } else if (injectedCommitFail) {
+                        UnknownCommitOutcomeException unknown =
+                                assertInstanceOf(UnknownCommitOutcomeException.class, expected.getCause());
+                        assertInstanceOf(SQLException.class, unknown.getCause());
+                        assertTrue(manager.dirty());
+                        manager.rehydrate().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                        assertFalse(manager.dirty());
+                    } else {
+                        assertInstanceOf(SQLException.class, expected.getCause());
+                    }
                 } finally {
                     db.failNextAuditInsert = null;
                     db.failNextCommit = null;
@@ -874,6 +927,7 @@ class TransactionalWritePathTest {
                     }
                     yield affected;
                 }
+                case "setFetchSize" -> null;
                 case "getGeneratedKeys" -> longResult(generated[0]);
                 case "executeQuery" -> executeQuery(sql, params, workAudit, workByCmd, workItems);
                 case "close" -> null;
@@ -988,6 +1042,10 @@ class TransactionalWritePathTest {
                 }
                 Long id = workByCmd.get(ByteBuffer.wrap((byte[]) params.get(1)));
                 return auditResult(id == null ? List.of() : List.of(workAudit.get(id)));
+            }
+            if (sql.contains("FROM audit_log WHERE log_id > ? ORDER BY log_id ASC")) {
+                long afterLogId = (Long) params.get(1);
+                return auditResult(new ArrayList<>(workAudit.tailMap(afterLogId, false).values()));
             }
             if (sql.contains("FROM audit_log WHERE log_id = ?")) {
                 AuditRow row = workAudit.get((Long) params.get(1));

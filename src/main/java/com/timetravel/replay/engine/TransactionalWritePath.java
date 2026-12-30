@@ -16,7 +16,7 @@ import java.util.Optional;
 import java.util.function.Consumer;
 
 /**
- * Transactional write path for executing commands atomically against MySQL (WBS 5.2).
+ * Transactional write path for executing commands atomically against MySQL (WBS 5.2–5.3).
  *
  * <p>Owns the JDBC connection and transaction boundary for each command execution:
  * <ol>
@@ -28,12 +28,16 @@ import java.util.function.Consumer;
  *         (or without the projection step when no {@link ProjectionDao} is configured).</li>
  *     <li>Commits strictly when a new row was appended; rolls back on duplicates or any failure
  *         so uncommitted writes and locks are released without altering caller memory.</li>
+ *     <li>If {@code conn.commit()} throws after {@code audit_log} append, performs a best-effort
+ *         rollback (attaching any rollback failure as suppressed on the underlying error) and
+ *         throws {@link UnknownCommitOutcomeException} so the engine enters the dirty state and
+ *         never guesses whether the commit landed.</li>
  *     <li>Invokes {@code afterCommit} strictly <strong>after</strong> {@code conn.commit()}
  *         succeeds, never on duplicates or rollbacks.</li>
  * </ol>
  *
- * <p>Scope note: unknown-commit dirty-state gating (WBS 5.3), undo/redo operations (WBS 5.4–5.5),
- * bounded stacks (WBS 5.6), and snapshot triggers (WBS 5.8) are intentionally outside this class.
+ * <p>Scope note: undo/redo operations (WBS 5.4–5.5), bounded stacks (WBS 5.6), and snapshot
+ * triggers (WBS 5.8) are intentionally outside this class.
  *
  * <p>No {@code get*} or {@code is*} helper methods are declared.
  */
@@ -146,12 +150,13 @@ public final class TransactionalWritePath {
         Objects.requireNonNull(afterCommit, "afterCommit must not be null");
 
         Connection conn = dataSource.getConnection();
+        boolean commitAttempted = false;
         boolean committed = false;
         boolean autoCommitRead = false;
         boolean originalAutoCommit = false;
         Throwable primaryError = null;
         SQLException cleanupError = null;
-        IdempotencyResult result;
+        IdempotencyResult result = null;
 
         try {
             originalAutoCommit = conn.getAutoCommit();
@@ -166,12 +171,30 @@ public final class TransactionalWritePath {
                     : idempotencyGuard.execute(tx, command);
 
             if (result instanceof IdempotencyResult.Appended) {
+                commitAttempted = true;
                 conn.commit();
                 committed = true;
             } else {
                 conn.rollback();
             }
         } catch (Throwable t) {
+            if (commitAttempted && !committed && result instanceof IdempotencyResult.Appended appended) {
+                try {
+                    conn.rollback();
+                } catch (SQLException rollbackEx) {
+                    t.addSuppressed(rollbackEx);
+                }
+                UnknownCommitOutcomeException unknown = new UnknownCommitOutcomeException(
+                        appended.commandId(),
+                        appended.logId(),
+                        "Commit outcome is unknown for command " + appended.commandId()
+                                + " (attempted log_id=" + appended.logId()
+                                + "); engine must be rehydrated",
+                        t
+                );
+                primaryError = unknown;
+                throw unknown;
+            }
             primaryError = t;
             if (!committed) {
                 try {

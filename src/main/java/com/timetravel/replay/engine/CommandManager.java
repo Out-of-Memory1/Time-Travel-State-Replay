@@ -4,12 +4,15 @@ import com.timetravel.replay.command.Command;
 import com.timetravel.replay.command.IdempotencyResult;
 import com.timetravel.replay.domain.reducer.StateReducer;
 import com.timetravel.replay.domain.state.EngineState;
+import com.timetravel.replay.persistence.audit.AuditLogEntry;
 import com.timetravel.replay.persistence.audit.EntryKind;
 
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -18,9 +21,10 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 /**
- * Single-writer execution engine (WBS 5.1–5.2).
+ * Single-writer execution engine (WBS 5.1–5.3).
  *
  * <p>All work is submitted to one dedicated writer thread obtained from
  * {@link Executors#newSingleThreadExecutor()}, so tasks run strictly in submission order and never
@@ -30,8 +34,14 @@ import java.util.concurrent.atomic.AtomicReference;
  * <p>When configured with a {@link TransactionalWritePath}, {@link #execute(Command)} runs the
  * transactional write path on the writer thread and updates in-memory {@link EngineState},
  * {@code lastCommittedLogId}, {@link StackHook}, and {@link SnapshotPolicy} strictly
- * <strong>after</strong> {@code conn.commit()} succeeds. Unknown-commit dirty-state handling,
- * undo/redo operations, bounded stacks, and snapshot triggers (5.3–5.8) are not implemented here.
+ * <strong>after</strong> {@code conn.commit()} succeeds. If a commit fails with an ambiguous
+ * outcome ({@link UnknownCommitOutcomeException}) or post-commit in-memory/hook application fails,
+ * the engine marks itself dirty, rejects all subsequent writes with {@link EngineDirtyException}
+ * without touching the database, and requires explicit {@link #rehydrate()} (or
+ * {@link #rehydrate(RehydrationSource)}) before resuming.
+ *
+ * <p>Undo/redo operations, bounded stacks, undo-scope ADR, and snapshot triggers (5.4–5.8) are not
+ * implemented here.
  *
  * <p>No {@code get*} or {@code is*} helper methods are declared.
  */
@@ -42,6 +52,9 @@ public final class CommandManager implements AutoCloseable {
     private record CommittedPosition(EngineState state, long lastLogId) {
     }
 
+    private record DirtyMarker(String reason, UUID failedCommandId, Long attemptedLogId, Throwable cause) {
+    }
+
     private final ExecutorService writer;
     private final AtomicReference<Thread> writerThread = new AtomicReference<>();
     private final AtomicBoolean shutdownRequested = new AtomicBoolean(false);
@@ -49,6 +62,7 @@ public final class CommandManager implements AutoCloseable {
     private final StackHook stackHook;
     private final SnapshotPolicy snapshotPolicy;
     private volatile CommittedPosition position;
+    private volatile DirtyMarker dirtyMarker;
 
     /**
      * Creates a WBS 5.1 skeleton {@link CommandManager} with no configured
@@ -135,13 +149,114 @@ public final class CommandManager implements AutoCloseable {
         return position.lastLogId();
     }
 
+    /** Returns {@code true} when the engine is dirty and rejecting writes until rehydrated. */
+    public boolean dirty() {
+        return dirtyMarker != null;
+    }
+
+    /** Returns the failure that marked the engine dirty, when dirty and a cause was recorded. */
+    public Optional<Throwable> dirtyCause() {
+        DirtyMarker marker = dirtyMarker;
+        return marker == null ? Optional.empty() : Optional.ofNullable(marker.cause());
+    }
+
+    /**
+     * Explicitly rehydrates in-memory state by replaying the entire {@code audit_log} from
+     * genesis ({@code log_id > 0}) on the single writer thread, clearing the dirty marker only
+     * after replay completes successfully.
+     *
+     * @throws IllegalStateException if no {@link TransactionalWritePath} was configured
+     */
+    public CompletableFuture<RehydratedState> rehydrate() {
+        if (writePath == null) {
+            throw new IllegalStateException("CommandManager has no TransactionalWritePath configured");
+        }
+        return rehydrate(this::replayFromAuditLog);
+    }
+
+    /**
+     * Explicitly rehydrates in-memory state using the supplied {@link RehydrationSource} on the
+     * single writer thread, clearing the dirty marker only after {@code source.load()} completes
+     * successfully and returns a non-null {@link RehydratedState}.
+     *
+     * @throws NullPointerException if {@code source} is {@code null}
+     */
+    public CompletableFuture<RehydratedState> rehydrate(RehydrationSource source) {
+        Objects.requireNonNull(source, "source must not be null");
+        return submit(() -> rehydrateOnWriter(source));
+    }
+
     private IdempotencyResult executeOnWriter(Command command) throws SQLException {
-        return writePath.execute(position.state(), command, appended -> {
-            EngineState nextState = StateReducer.apply(position.state(), appended.event());
-            position = new CommittedPosition(nextState, appended.logId());
-            stackHook.onCommitted(EntryKind.DO, appended.logId());
-            snapshotPolicy.afterCommit(appended.logId());
-        });
+        requireClean("execute command " + command.commandId());
+        try {
+            return writePath.execute(position.state(), command, appended -> {
+                try {
+                    EngineState nextState = StateReducer.apply(position.state(), appended.event());
+                    position = new CommittedPosition(nextState, appended.logId());
+                    stackHook.onCommitted(EntryKind.DO, appended.logId());
+                    snapshotPolicy.afterCommit(appended.logId());
+                } catch (Throwable postCommitError) {
+                    markDirtyOnWriter(
+                            "Post-commit in-memory update failed after committing log_id=" + appended.logId(),
+                            appended.commandId(),
+                            appended.logId(),
+                            postCommitError
+                    );
+                    throw postCommitError;
+                }
+            });
+        } catch (UnknownCommitOutcomeException e) {
+            markDirtyOnWriter(e.getMessage(), e.commandId(), e.attemptedLogId(), e);
+            throw e;
+        }
+    }
+
+    private void requireClean(String action) {
+        DirtyMarker marker = dirtyMarker;
+        if (marker != null) {
+            throw new EngineDirtyException(
+                    "Engine is dirty and cannot " + action + " until rehydrated: " + marker.reason(),
+                    marker.reason(),
+                    marker.failedCommandId(),
+                    marker.attemptedLogId(),
+                    marker.cause()
+            );
+        }
+    }
+
+    private void markDirtyOnWriter(
+            String reason,
+            UUID failedCommandId,
+            Long attemptedLogId,
+            Throwable cause
+    ) {
+        dirtyMarker = new DirtyMarker(reason, failedCommandId, attemptedLogId, cause);
+    }
+
+    private RehydratedState rehydrateOnWriter(RehydrationSource source) throws Exception {
+        RehydratedState loaded = Objects.requireNonNull(
+                source.load(),
+                "RehydrationSource.load() must not return null"
+        );
+        position = new CommittedPosition(loaded.state(), loaded.lastCommittedLogId());
+        dirtyMarker = null;
+        return loaded;
+    }
+
+    private RehydratedState replayFromAuditLog() throws SQLException {
+        EngineState replayedState = EngineState.empty();
+        long lastLogId = 0L;
+        long replayedEntries = 0L;
+        try (Stream<AuditLogEntry> stream = writePath.auditLogDao().readAfter(0L)) {
+            var iterator = stream.iterator();
+            while (iterator.hasNext()) {
+                AuditLogEntry entry = iterator.next();
+                replayedState = StateReducer.apply(replayedState, entry.event());
+                lastLogId = entry.logId();
+                replayedEntries++;
+            }
+        }
+        return new RehydratedState(replayedState, lastLogId, replayedEntries);
     }
 
     /**
