@@ -5,13 +5,13 @@ import com.timetravel.replay.persistence.audit.EntryKind;
 import java.util.OptionalLong;
 
 /**
- * Post-commit notification and undo-stack peek hook used on the single writer
- * thread (WBS 5.2, 5.4).
+ * Post-commit notification and undo/redo-stack peek hook used on the single writer
+ * thread (WBS 5.2, 5.4, 5.5).
  *
- * <p>{@link #peekUndo()} lets undo execution inspect the top {@code log_id} without
- * popping it before commit. The bounded undo/redo stack implementation (WBS 5.6)
- * plugs in by implementing both {@link #onCommitted(EntryKind, long)} and
- * {@link #peekUndo()} without modifying the transactional write path.
+ * <p>{@link #peekUndo()} and {@link #peekRedo()} let undo/redo execution inspect the
+ * top {@code log_id} without popping it before commit. The bounded undo/redo stack
+ * implementation (WBS 5.6) plugs in by implementing {@link #onCommitted(EntryKind, long)},
+ * {@link #peekUndo()}, and {@link #peekRedo()} without modifying the transactional write path.
  *
  * <p>No {@code get*} or {@code is*} helper methods are declared.
  */
@@ -41,6 +41,18 @@ public interface StackHook {
      * @return top undo target {@code log_id}, or {@link OptionalLong#empty()} if empty or unsupported
      */
     default OptionalLong peekUndo() {
+        return OptionalLong.empty();
+    }
+
+    /**
+     * Peeks the top {@code audit_log.log_id} eligible to be redone without removing
+     * it from the stack (WBS 5.5). Implementations must only pop redo and push the
+     * newly committed {@code REDO} {@code log_id} onto undo inside
+     * {@link #onCommitted(EntryKind, long)} after the transaction commits.
+     *
+     * @return top redo target {@code log_id}, or {@link OptionalLong#empty()} if empty or unsupported
+     */
+    default OptionalLong peekRedo() {
         return OptionalLong.empty();
     }
 }

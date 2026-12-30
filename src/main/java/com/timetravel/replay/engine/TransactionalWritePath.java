@@ -21,14 +21,16 @@ import com.timetravel.replay.persistence.projection.ProjectionDao;
 import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.UUID;
 import java.util.function.Consumer;
 
 /**
- * Transactional write path for executing commands and compensating undo operations
- * atomically against MySQL (WBS 5.2–5.4).
+ * Transactional write path for executing commands, compensating undo operations, and
+ * re-applied redo operations atomically against MySQL (WBS 5.2–5.5).
  *
  * <p>Owns the JDBC connection and transaction boundary for each write operation:
  * <ol>
@@ -46,6 +48,13 @@ import java.util.function.Consumer;
  *         {@link ProjectionDao#apply(Connection, Event)}, and appends an {@code UNDO} row
  *         carrying {@code ref_log_id} and the concrete {@code event_type},
  *         {@code payload_version}, and canonical {@code payload}.</li>
+ *     <li>For redo ({@link #executeRedo}), performs an idempotency check first, loads the
+ *         referenced {@code DO}/{@code REDO} row, stamps {@link RedoRequest}'s frozen
+ *         metadata onto the original concrete {@link Event}, validates it against
+ *         {@link StateReducer#apply(EngineState, Event)} and optional
+ *         {@link ProjectionDao#apply(Connection, Event)}, and appends a {@code REDO} row
+ *         carrying {@code ref_log_id} and the concrete {@code event_type},
+ *         {@code payload_version}, and canonical {@code payload}.</li>
  *     <li>Commits strictly when a new row was appended; rolls back on duplicates or any failure
  *         so uncommitted writes and locks are released without altering caller memory.</li>
  *     <li>If {@code conn.commit()} throws after {@code audit_log} append, performs a best-effort
@@ -56,7 +65,7 @@ import java.util.function.Consumer;
  *         succeeds, never on duplicates or rollbacks.</li>
  * </ol>
  *
- * <p>Scope note: redo operations (WBS 5.5), bounded stacks (WBS 5.6), and snapshot triggers
+ * <p>Scope note: bounded stacks (WBS 5.6), undo-scope ADR (WBS 5.7), and snapshot triggers
  * (WBS 5.8) are intentionally outside this class.
  *
  * <p>No {@code get*} or {@code is*} helper methods are declared.
@@ -282,7 +291,12 @@ public final class TransactionalWritePath {
                         e
                 );
             }
-            Event compensating = stampUndoMetadata(inverse, request);
+            Event compensating = stampEventMetadata(
+                    inverse,
+                    request.eventId(),
+                    request.actorId(),
+                    request.occurredAt()
+            );
 
             // 6. Pure state precondition check before any DB write.
             try {
@@ -323,30 +337,168 @@ public final class TransactionalWritePath {
         }, afterCommit);
     }
 
-    private static Event stampUndoMetadata(Event inverse, UndoRequest request) {
-        return switch (inverse) {
-            case ItemCreated created -> new ItemCreated(
+    /**
+     * Executes a re-applied redo operation in a single JDBC transaction with a no-op
+     * post-commit callback (WBS 5.5).
+     *
+     * @see #executeRedo(EngineState, OptionalLong, RedoRequest, Consumer)
+     */
+    public IdempotencyResult executeRedo(
+            EngineState currentState,
+            OptionalLong targetLogId,
+            RedoRequest request
+    ) throws SQLException {
+        return executeRedo(currentState, targetLogId, request, ignored -> {
+        });
+    }
+
+    /**
+     * Executes a re-applied redo operation in a single JDBC transaction (WBS 5.5),
+     * invoking {@code afterCommit} strictly after {@code conn.commit()} succeeds for a
+     * newly appended {@code REDO} entry.
+     *
+     * <p>The {@code idempotencyGuard} lookup runs <em>before</em> checking
+     * {@code targetLogId.isEmpty()} so retrying an already-committed redo {@code commandId}
+     * after the redo stack became empty still resolves to {@link IdempotencyResult.Duplicate}.
+     *
+     * @param currentState current committed immutable {@link EngineState}
+     * @param targetLogId  peeked top {@code audit_log.log_id} on the redo stack
+     * @param request      deterministically frozen redo request carrying {@code commandId},
+     *                     {@code actorId}, {@code eventId}, and {@code occurredAt}
+     * @param afterCommit  callback invoked only after a successful commit of an {@link IdempotencyResult.Appended}
+     * @return {@link IdempotencyResult.Appended} carrying the re-applied concrete event when committed,
+     *         or {@link IdempotencyResult.Duplicate} when {@code request.commandId()} was already logged
+     * @throws NullPointerException          if any argument is {@code null}
+     * @throws UndoNotPossibleException      if the redo stack is empty, {@code targetLogId <= 0}, the referenced
+     *                                       row is missing or is an {@code UNDO}, or re-applying the event conflicts
+     *                                       with {@code currentState}
+     * @throws DuplicateCommandException     if a concurrent transaction logged {@code request.commandId()}
+     *                                       after the projection update ran (transaction is rolled back)
+     * @throws UnknownCommitOutcomeException if {@code conn.commit()} fails after {@code audit_log} append
+     * @throws SQLException                  if opening, executing, committing, or cleaning up the transaction fails
+     */
+    public IdempotencyResult executeRedo(
+            EngineState currentState,
+            OptionalLong targetLogId,
+            RedoRequest request,
+            Consumer<IdempotencyResult.Appended> afterCommit
+    ) throws SQLException {
+        Objects.requireNonNull(currentState, "currentState must not be null");
+        Objects.requireNonNull(targetLogId, "targetLogId must not be null");
+        Objects.requireNonNull(request, "request must not be null");
+        Objects.requireNonNull(afterCommit, "afterCommit must not be null");
+
+        return runInTransaction(currentState, tx -> {
+            // 1. Idempotency pre-check first (handles retries even after the redo stack is empty).
+            Optional<AuditLogEntry> existing = idempotencyGuard.findOriginal(tx, request.commandId());
+            if (existing.isPresent()) {
+                return IdempotencyResult.Duplicate.of(existing.get());
+            }
+
+            // 2. Validate peeked target log_id.
+            if (targetLogId.isEmpty()) {
+                throw new UndoNotPossibleException("Redo stack is empty");
+            }
+            long refLogId = targetLogId.getAsLong();
+            if (refLogId <= 0) {
+                throw new UndoNotPossibleException(
+                        refLogId,
+                        "Redo target log_id must be > 0, got: " + refLogId
+                );
+            }
+
+            // 3. Load referenced audit_log row on the active transaction connection.
+            AuditLogEntry referenced = auditLogDao.findById(tx.connection(), refLogId).orElseThrow(
+                    () -> new UndoNotPossibleException(
+                            refLogId,
+                            "Cannot redo: audit_log entry not found for log_id=" + refLogId
+                    )
+            );
+
+            // 4. Reject targeting an UNDO entry (only DO and REDO entries hold the forward event to re-apply).
+            if (referenced.entryKind() == EntryKind.UNDO) {
+                throw new UndoNotPossibleException(
+                        refLogId,
+                        "Cannot redo an UNDO audit_log entry at log_id=" + refLogId
+                );
+            }
+
+            // 5. Stamp frozen redo request metadata onto the original concrete event (already upcasted).
+            Event reapplied = stampEventMetadata(
+                    referenced.event(),
                     request.eventId(),
-                    created.targetId(),
                     request.actorId(),
-                    request.occurredAt(),
+                    request.occurredAt()
+            );
+
+            // 6. Pure state precondition check before any DB write.
+            try {
+                StateReducer.apply(currentState, reapplied);
+            } catch (IllegalStateException e) {
+                throw new UndoNotPossibleException(
+                        refLogId,
+                        "Redo conflict for log_id=" + refLogId + ": " + e.getMessage(),
+                        e
+                );
+            }
+
+            // 7. Optional projection update (optimistic concurrency conflict rolls back).
+            if (projectionDao != null) {
+                projectionDao.apply(tx.connection(), reapplied);
+            }
+
+            // 8. Append REDO entry storing concrete event_type, payload_version, and payload.
+            NewAuditLogEntry redoEntry = NewAuditLogEntry.ofRedo(
+                    request.commandId(),
+                    refLogId,
+                    reapplied,
+                    request.occurredAt()
+            );
+            IdempotencyResult result = idempotencyGuard.append(tx, redoEntry);
+
+            // 9. Lost concurrent race guard when projection work already ran.
+            if (projectionDao != null && result instanceof IdempotencyResult.Duplicate duplicate) {
+                throw new DuplicateCommandException(
+                        request.commandId(),
+                        duplicate.logId(),
+                        "command_id " + request.commandId() + " was logged concurrently at log_id "
+                                + duplicate.logId() + " after projection update ran; the caller must roll back"
+                );
+            }
+
+            return result;
+        }, afterCommit);
+    }
+
+    private static Event stampEventMetadata(
+            Event source,
+            UUID eventId,
+            String actorId,
+            Instant occurredAt
+    ) {
+        return switch (source) {
+            case ItemCreated created -> new ItemCreated(
+                    eventId,
+                    created.targetId(),
+                    actorId,
+                    occurredAt,
                     created.payloadVersion(),
                     created.item()
             );
             case ItemUpdated updated -> new ItemUpdated(
-                    request.eventId(),
+                    eventId,
                     updated.targetId(),
-                    request.actorId(),
-                    request.occurredAt(),
+                    actorId,
+                    occurredAt,
                     updated.payloadVersion(),
                     updated.before(),
                     updated.after()
             );
             case ItemDeleted deleted -> new ItemDeleted(
-                    request.eventId(),
+                    eventId,
                     deleted.targetId(),
-                    request.actorId(),
-                    request.occurredAt(),
+                    actorId,
+                    occurredAt,
                     deleted.payloadVersion(),
                     deleted.deletedSubtree()
             );
