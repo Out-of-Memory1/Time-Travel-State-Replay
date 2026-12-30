@@ -12,6 +12,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -24,23 +25,23 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 /**
- * Single-writer execution engine (WBS 5.1–5.3).
+ * Single-writer execution engine (WBS 5.1–5.4).
  *
  * <p>All work is submitted to one dedicated writer thread obtained from
  * {@link Executors#newSingleThreadExecutor()}, so tasks run strictly in submission order and never
  * concurrently; no {@code synchronized} is needed. Every operation returns a
  * {@link CompletableFuture}.
  *
- * <p>When configured with a {@link TransactionalWritePath}, {@link #execute(Command)} runs the
- * transactional write path on the writer thread and updates in-memory {@link EngineState},
- * {@code lastCommittedLogId}, {@link StackHook}, and {@link SnapshotPolicy} strictly
- * <strong>after</strong> {@code conn.commit()} succeeds. If a commit fails with an ambiguous
- * outcome ({@link UnknownCommitOutcomeException}) or post-commit in-memory/hook application fails,
- * the engine marks itself dirty, rejects all subsequent writes with {@link EngineDirtyException}
- * without touching the database, and requires explicit {@link #rehydrate()} (or
- * {@link #rehydrate(RehydrationSource)}) before resuming.
+ * <p>When configured with a {@link TransactionalWritePath}, {@link #execute(Command)} and
+ * {@link #undo(UndoRequest)} run the transactional write path on the writer thread and update
+ * in-memory {@link EngineState}, {@code lastCommittedLogId}, {@link StackHook}, and
+ * {@link SnapshotPolicy} strictly <strong>after</strong> {@code conn.commit()} succeeds. If a
+ * commit fails with an ambiguous outcome ({@link UnknownCommitOutcomeException}) or post-commit
+ * in-memory/hook application fails, the engine marks itself dirty, rejects all subsequent writes
+ * with {@link EngineDirtyException} without touching the database, and requires explicit
+ * {@link #rehydrate()} (or {@link #rehydrate(RehydrationSource)}) before resuming.
  *
- * <p>Undo/redo operations, bounded stacks, undo-scope ADR, and snapshot triggers (5.4–5.8) are not
+ * <p>Redo operations, bounded stacks, undo-scope ADR, and snapshot triggers (5.5–5.8) are not
  * implemented here.
  *
  * <p>No {@code get*} or {@code is*} helper methods are declared.
@@ -139,6 +140,23 @@ public final class CommandManager implements AutoCloseable {
         return submit(() -> executeOnWriter(command));
     }
 
+    /**
+     * Submits {@code request} to undo the top entry peeked from {@link StackHook#peekUndo()}
+     * as a compensating {@code UNDO} row through the transactional write path on the single
+     * writer thread (WBS 5.4). In-memory state, last committed {@code log_id}, {@link StackHook},
+     * and {@link SnapshotPolicy} are updated strictly after {@code conn.commit()} succeeds.
+     *
+     * @throws NullPointerException  if {@code request} is {@code null}
+     * @throws IllegalStateException if no {@link TransactionalWritePath} was configured
+     */
+    public CompletableFuture<IdempotencyResult> undo(UndoRequest request) {
+        Objects.requireNonNull(request, "request must not be null");
+        if (writePath == null) {
+            throw new IllegalStateException("CommandManager has no TransactionalWritePath configured");
+        }
+        return submit(() -> undoOnWriter(request));
+    }
+
     /** Returns the latest committed in-memory {@link EngineState}. */
     public EngineState state() {
         return position.state();
@@ -189,25 +207,47 @@ public final class CommandManager implements AutoCloseable {
     private IdempotencyResult executeOnWriter(Command command) throws SQLException {
         requireClean("execute command " + command.commandId());
         try {
-            return writePath.execute(position.state(), command, appended -> {
-                try {
-                    EngineState nextState = StateReducer.apply(position.state(), appended.event());
-                    position = new CommittedPosition(nextState, appended.logId());
-                    stackHook.onCommitted(EntryKind.DO, appended.logId());
-                    snapshotPolicy.afterCommit(appended.logId());
-                } catch (Throwable postCommitError) {
-                    markDirtyOnWriter(
-                            "Post-commit in-memory update failed after committing log_id=" + appended.logId(),
-                            appended.commandId(),
-                            appended.logId(),
-                            postCommitError
-                    );
-                    throw postCommitError;
-                }
-            });
+            return writePath.execute(
+                    position.state(),
+                    command,
+                    appended -> applyPostCommitOnWriter(EntryKind.DO, appended)
+            );
         } catch (UnknownCommitOutcomeException e) {
             markDirtyOnWriter(e.getMessage(), e.commandId(), e.attemptedLogId(), e);
             throw e;
+        }
+    }
+
+    private IdempotencyResult undoOnWriter(UndoRequest request) throws SQLException {
+        requireClean("undo command " + request.commandId());
+        OptionalLong targetLogId = stackHook.peekUndo();
+        try {
+            return writePath.executeUndo(
+                    position.state(),
+                    targetLogId,
+                    request,
+                    appended -> applyPostCommitOnWriter(EntryKind.UNDO, appended)
+            );
+        } catch (UnknownCommitOutcomeException e) {
+            markDirtyOnWriter(e.getMessage(), e.commandId(), e.attemptedLogId(), e);
+            throw e;
+        }
+    }
+
+    private void applyPostCommitOnWriter(EntryKind kind, IdempotencyResult.Appended appended) {
+        try {
+            EngineState nextState = StateReducer.apply(position.state(), appended.event());
+            position = new CommittedPosition(nextState, appended.logId());
+            stackHook.onCommitted(kind, appended.logId());
+            snapshotPolicy.afterCommit(appended.logId());
+        } catch (Throwable postCommitError) {
+            markDirtyOnWriter(
+                    "Post-commit in-memory update failed after committing log_id=" + appended.logId(),
+                    appended.commandId(),
+                    appended.logId(),
+                    postCommitError
+            );
+            throw postCommitError;
         }
     }
 

@@ -2,12 +2,16 @@ package com.timetravel.replay.engine;
 
 import com.timetravel.replay.persistence.audit.EntryKind;
 
+import java.util.OptionalLong;
+
 /**
- * Post-commit notification hook invoked after a database transaction commits
- * on the single writer thread (WBS 5.2).
+ * Post-commit notification and undo-stack peek hook used on the single writer
+ * thread (WBS 5.2, 5.4).
  *
- * <p>Allows the bounded undo/redo stack implementation (WBS 5.6) to plug in
- * without modifying the transactional write path.
+ * <p>{@link #peekUndo()} lets undo execution inspect the top {@code log_id} without
+ * popping it before commit. The bounded undo/redo stack implementation (WBS 5.6)
+ * plugs in by implementing both {@link #onCommitted(EntryKind, long)} and
+ * {@link #peekUndo()} without modifying the transactional write path.
  *
  * <p>No {@code get*} or {@code is*} helper methods are declared.
  */
@@ -27,4 +31,16 @@ public interface StackHook {
      * @param logId positive committed {@code audit_log.log_id}
      */
     void onCommitted(EntryKind kind, long logId);
+
+    /**
+     * Peeks the top {@code audit_log.log_id} eligible to be undone without removing
+     * it from the stack (WBS 5.4). Implementations must only pop on
+     * {@link #onCommitted(EntryKind, long)} after the compensating {@code UNDO}
+     * transaction commits.
+     *
+     * @return top undo target {@code log_id}, or {@link OptionalLong#empty()} if empty or unsupported
+     */
+    default OptionalLong peekUndo() {
+        return OptionalLong.empty();
+    }
 }
